@@ -432,13 +432,9 @@ class ProactorDispatcher : public DispatchPolicy {
 //
 
 inline void ProactorBase::WakeupIfNeeded() {
-  // fetch_add(relaxed) or any RMW(relaxed) should be able to synchronize with CAS (any other RMW)
-  // in proactors. So relaxed ordering should be enough here.
-  // See https://eel.is/c++draft/atomics.order#10 for more details,
-  // and https://stackoverflow.com/q/79144285/2280111 for the whole debate.
-  // However, we observed missed notifications on ARM64 with relaxed ordering that seems to
-  // disappear with acq_rel ordering. Maybe likely the bug is somewhere else, but we keep
-  // memory_order_acq_rel until further notice.
+  // Release: a proactor that reads this bump must also see the queued task. With relaxed ordering
+  // ARM64 may expose the bump first, which likely caused the missed notifications seen there.
+  // The proactors reset tq_seq_ with an RMW for the same reason, so a bump is never wiped unread.
   auto current = tq_seq_.fetch_add(2, std::memory_order_acq_rel);
   if (current == WAIT_SECTION_STATE) {
     // We protect WakeRing using tq_seq_. That means only one thread at a time
