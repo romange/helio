@@ -289,7 +289,7 @@ void EpollProactor::MainLoop(detail::Scheduler* scheduler) {
       LOG(FATAL) << "TBD: " << errno << " " << strerror(errno);
     }
 
-    // An RMW: a store may erase a producer's increment before we see its task, losing a wakeup.
+    // RMW: orders try_dequeue() strictly after the reset, so a wiped bump can't lose a wakeup.
     tq_seq_.exchange(0, std::memory_order_acq_rel);
 
     uint32_t cqe_count = epoll_res;
