@@ -1065,7 +1065,9 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
 #endif
       ++stats_.num_stalls;
       tq_seq = 0;
-      tq_seq_.store(0, std::memory_order_release);
+
+      // An RMW: a store may erase a producer's increment before we see its task, losing a wakeup.
+      tq_seq_.exchange(0, std::memory_order_acq_rel);
     }
   }
 

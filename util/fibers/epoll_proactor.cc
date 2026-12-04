@@ -288,7 +288,9 @@ void EpollProactor::MainLoop(detail::Scheduler* scheduler) {
         continue;
       LOG(FATAL) << "TBD: " << errno << " " << strerror(errno);
     }
-    tq_seq_.store(0, std::memory_order_release);
+
+    // An RMW: a store may erase a producer's increment before we see its task, losing a wakeup.
+    tq_seq_.exchange(0, std::memory_order_acq_rel);
 
     uint32_t cqe_count = epoll_res;
     if (cqe_count) {

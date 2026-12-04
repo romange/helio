@@ -1660,6 +1660,27 @@ TEST_P(ProactorTest, AwaitBrief) {
   EXPECT_EQ(15, j);
 }
 
+// Back-to-back dispatches, like AwaitBrief chains; with no timers a lost wakeup never heals.
+TEST_P(ProactorTest, DispatchWakesIdleProactor) {
+  atomic_uint64_t done{0};
+  bool lost = false;
+  const uint64_t end = base::CycleClock::Now() + base::CycleClock::FromUsec(1'000'000);
+  for (uint64_t i = 1; !lost && base::CycleClock::Now() < end; ++i) {
+    proactor()->DispatchBrief([&done, i] { done.store(i, memory_order_release); });
+
+    auto deadline = chrono::steady_clock::now() + 5s;
+    while (done.load(memory_order_acquire) != i) {
+      if (!lost && chrono::steady_clock::now() > deadline) {
+        lost = true;
+
+        // A new task does wake the proactor, so the test can finish.
+        proactor()->DispatchBrief([] {});
+      }
+    }
+  }
+  EXPECT_FALSE(lost);
+}
+
 TEST_P(ProactorTest, AdaptivePoll) {
   if (GetProactorType() != "uring") {
     GTEST_SKIP() << "Only UringProactor implements adaptive polling";
