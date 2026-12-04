@@ -1660,8 +1660,14 @@ TEST_P(ProactorTest, AwaitBrief) {
   EXPECT_EQ(15, j);
 }
 
+// One producer cannot reach the uring window, and the IP family is irrelevant.
+class EpollWakeTest : public ProactorTest {};
+
+INSTANTIATE_TEST_SUITE_P(Epoll, EpollWakeTest, testing::Values(TestParams("epoll", false)),
+                         [](const auto& info) { return info.param.ToString(); });
+
 // Back-to-back dispatches, like AwaitBrief chains; with no timers a lost wakeup never heals.
-TEST_P(ProactorTest, DispatchWakesIdleProactor) {
+TEST_P(EpollWakeTest, DispatchWakesIdleProactor) {
   atomic_uint64_t done{0};
   bool lost = false;
   const uint64_t end = base::CycleClock::Now() + base::CycleClock::FromUsec(1'000'000);

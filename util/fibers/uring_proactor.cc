@@ -1067,7 +1067,7 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
       tq_seq = 0;
 
       // RMW: orders try_dequeue() strictly after the reset, so a wiped bump can't lose a wakeup.
-      tq_seq_.exchange(0, std::memory_order_acq_rel);
+      tq_seq_.exchange(0, std::memory_order_acquire);
     }
   }
 

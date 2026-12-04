@@ -290,7 +290,7 @@ void EpollProactor::MainLoop(detail::Scheduler* scheduler) {
     }
 
     // RMW: orders try_dequeue() strictly after the reset, so a wiped bump can't lose a wakeup.
-    tq_seq_.exchange(0, std::memory_order_acq_rel);
+    tq_seq_.exchange(0, std::memory_order_acquire);
 
     uint32_t cqe_count = epoll_res;
     if (cqe_count) {
