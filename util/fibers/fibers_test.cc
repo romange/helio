@@ -14,6 +14,7 @@
 #include <atomic>
 #include <boost/intrusive/slist.hpp>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -1744,6 +1745,67 @@ TEST_P(EpollWakeTest, DispatchWakesIdleProactor) {
     }
   }
   EXPECT_FALSE(lost);
+}
+
+TEST_P(ProactorTest, BusyFiberQueueDoesNotStarveTimersOrBriefTasks) {
+  FiberQueue queue;
+  Fiber consumer, timer;
+  Done start_timer;
+  atomic<bool> running{true}, started{false}, timer_ran{false}, brief_ran{false};
+  atomic<bool> enqueue_failed{false};
+  atomic<unsigned> accepted{1}, executed{0};
+  function<void()> work;
+  work = [&] {
+    ++executed;
+    started = true;
+    if (running) {
+      // Keep the queue nonempty without relying on producer-thread scheduling.
+      if (queue.TryAdd([&] { work(); }))
+        ++accepted;
+      else
+        enqueue_failed = true;
+    }
+  };
+
+  proactor()->Await([&] {
+    timer = Fiber(Launch::dispatch, "queue_fairness_timer", [&] {
+      // Start the timer only after the busy queue and brief callback have run.
+      // Otherwise a delayed producer could let it expire before any load exists.
+      start_timer.Wait();
+      ThisFiber::SleepFor(10ms);
+      timer_ran = true;
+    });
+    consumer = Fiber(Fiber::Opts{.priority = FiberPriority::HIGH, .name = "busy_queue"},
+                     [&] { queue.Run(); });
+  });
+  EXPECT_TRUE(queue.TryAdd([&] { work(); }));
+
+  const auto deadline = chrono::steady_clock::now() + 1s;
+  while (!started && chrono::steady_clock::now() < deadline)
+    this_thread::sleep_for(1ms);
+  const bool started_under_load = started;
+  proactor()->DispatchBrief([&] {
+    brief_ran = true;
+    start_timer.Notify();
+  });
+  while ((!timer_ran || !brief_ran) && chrono::steady_clock::now() < deadline)
+    this_thread::sleep_for(1ms);
+
+  const bool timer_progressed_under_load = timer_ran;
+  const bool brief_progressed_under_load = brief_ran;
+  running = false;
+  proactor()->Await([&] {
+    queue.Shutdown();
+    consumer.Join();
+    start_timer.Notify();
+    timer.Join();
+  });
+
+  EXPECT_TRUE(started_under_load);
+  EXPECT_FALSE(enqueue_failed);
+  EXPECT_EQ(accepted, executed);
+  EXPECT_TRUE(timer_progressed_under_load);
+  EXPECT_TRUE(brief_progressed_under_load);
 }
 
 TEST_P(ProactorTest, AdaptivePoll) {

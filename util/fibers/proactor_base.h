@@ -310,7 +310,9 @@ class ProactorBase {
   }
 
   // Returns true if we should poll scheduler tasks that run periodically but not too often.
-  bool ShouldPollL2Tasks() const;
+  bool ShouldPollL2Tasks(uint64_t now) const {
+    return now - last_level2_cycle_ >= l2_poll_interval_cycles_;
+  }
 
   // Runs all the tasks that should run periodically but not too often. Skips the run if
   // they recently run.
@@ -403,6 +405,7 @@ class ProactorBase {
 
   bool running_bounded_work_ = false;
   uint64_t last_level2_cycle_ = 0;
+  uint64_t l2_poll_interval_cycles_ = 0;
   uint64_t cpu_measure_cycle_start_ = 0, cpu_idle_cycles_ = 0;
   uint64_t load_numerator_ = 0, load_denominator_ = 1;
 };

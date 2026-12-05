@@ -968,12 +968,6 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
 
       ReapCompletions(cqe_count, UINT_MAX, cqes, dispatcher);
 
-      // TODO: while fibers keep the loop busy, sleeping fibers wake only here, at most once per
-      // 2.5ms and only after completions. Without completions they wait until the loop runs
-      // out of work. Consider expired sleep deadlines in Scheduler::ServicePendingWork() as well.
-      if (ShouldPollL2Tasks()) {
-        RunL2Tasks(scheduler);
-      }
       ResetBusyPoll();
     }
 
@@ -983,29 +977,31 @@ void UringProactor::MainLoop(detail::Scheduler* scheduler) {
     if (had_ready) {
       ResetBusyPoll();
     }
+
+    bool restart_tight_loop = false;
     if (run_res == RunFiberResult::HAS_ACTIVE) {
       // all our ready fibers have been processed. Lets try to submit more sqes.
-      jump_from = JUMP_FROM_READY;
-      continue;
-    }
-
-    if (has_cpu_work || io_uring_sq_ready(&ring_) > 0) {
-      jump_from = JUMP_FROM_READY;
+      restart_tight_loop = true;
+    } else if (has_cpu_work || io_uring_sq_ready(&ring_) > 0) {
       ResetBusyPoll();
-      continue;
+      restart_tight_loop = true;
+    } else {
+      had_ready = scheduler->HasReady(FiberPriority::BACKGROUND);
+      run_res = scheduler->Run(FiberPriority::BACKGROUND);
+      if (had_ready) {
+        ResetBusyPoll();
+      }
+      if (run_res == RunFiberResult::HAS_ACTIVE || io_uring_sq_ready(&ring_) > 0) {
+        restart_tight_loop = true;
+      }
     }
 
-    had_ready = scheduler->HasReady(FiberPriority::BACKGROUND);
-    run_res = scheduler->Run(FiberPriority::BACKGROUND);
-    if (had_ready) {
-      ResetBusyPoll();
-    }
-    if (run_res == RunFiberResult::HAS_ACTIVE) {
-      jump_from = JUMP_FROM_READY;
-      continue;
-    }
-
-    if (io_uring_sq_ready(&ring_) > 0) {
+    if (restart_tight_loop) {
+      // Continuously busy work skips RunL2Tasks() below; poll it periodically using the
+      // already-sampled busy_poll_start_cycle_ so sleepers and terminated fibers do not starve.
+      if (ABSL_PREDICT_FALSE(ShouldPollL2Tasks(busy_poll_start_cycle_))) {
+        RunL2Tasks(scheduler);
+      }
       jump_from = JUMP_FROM_READY;
       continue;
     }
