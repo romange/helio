@@ -7,7 +7,9 @@
 
 #include <thread>
 
+#include "base/cycle_clock.h"
 #include "base/pthread_utils.h"
+#include "util/fibers/fibers.h"
 
 namespace util {
 namespace fb2 {
@@ -21,6 +23,8 @@ FiberQueue::FiberQueue(unsigned queue_size) : queue_(queue_size) {
 
 void FiberQueue::Run() {
   static constexpr unsigned kBatchSize = 16;
+  static constexpr unsigned kRunBudgetUsec = 1000;
+  const uint64_t run_budget_cycles = base::CycleClock::FromUsec(kRunBudgetUsec);
 
   bool is_closed = false;
   Tasklet batch[kBatchSize];
@@ -53,6 +57,11 @@ void FiberQueue::Run() {
 
       for (unsigned i = 0; i < count; ++i) {
         batch[i]();
+        // await() does not suspend while producers keep the queue nonempty.
+        // Return to the dispatcher so I/O and timers can progress under load.
+        if (ThisFiber::GetRunningTimeCycles() >= run_budget_cycles) {
+          ThisFiber::Yield();
+        }
       }
       count = 0;
     }

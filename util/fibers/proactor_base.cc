@@ -112,6 +112,7 @@ void ProactorBase::Run() {
   VLOG(1) << "ProactorBase::Run";
   CHECK(tl_info_.owner) << "Init was not called";
 
+  l2_poll_interval_cycles_ = base::CycleClock::FromUsec(3000);
   SetCustomDispatcher(new ProactorDispatcher(this));
 
   is_stopped_ = false;
@@ -354,26 +355,21 @@ uint64_t ProactorBase::GetCurrentBusyCycles() const {
   return base::CycleClock::Now() - io_wait_end_cycle_;
 }
 
-// The threshold is set to ~2.5ms.
-bool ProactorBase::ShouldPollL2Tasks() const {
-  uint64_t now = base::CycleClock::Now();
-  return now > last_level2_cycle_ + base::CycleClock::FromUsec(2560);
-}
-
 bool ProactorBase::RunL2Tasks(detail::Scheduler* scheduler) {
   // avoid calling steady_clock::now() too much.
   // Cycles count can reset, for example when CPU is suspended, therefore we also allow
   // "returning  into past". False positive is possible but it's not a big deal.
   uint64_t now = base::CycleClock::Now();
+  bool clock_went_backwards = false;
   if (ABSL_PREDICT_FALSE(now < last_level2_cycle_)) {
     // LOG_FIRST_N - otherwise every adjustment will trigger num-threads messages.
     LOG_FIRST_N(WARNING, 1) << "The cycle clock was adjusted backwards by "
                             << last_level2_cycle_ - now << " cycles";
-    now = last_level2_cycle_ + base::CycleClock::FromUsec(10);
+    clock_went_backwards = true;
   }
 
   bool result = false;
-  if (now >= last_level2_cycle_ + base::CycleClock::FromUsec(10)) {
+  if (clock_went_backwards || now - last_level2_cycle_ >= base::CycleClock::FromUsec(10)) {
     last_level2_cycle_ = now;
     scheduler->DestroyTerminated();
     if (scheduler->HasSleepingFibers()) {
