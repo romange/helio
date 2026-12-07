@@ -332,7 +332,9 @@ function(cxx_link target)
 endfunction()
 
 SET_PROPERTY(GLOBAL PROPERTY "test_list_property" "")
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
+if(NOT HELIO_DEPS_BOOTSTRAP)
+  add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
+endif()
 
 # Defines a C++ test executable, links it with GTest/Benchmark, and registers it with CTest.
 #

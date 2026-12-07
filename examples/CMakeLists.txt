@@ -12,12 +12,7 @@ cxx_link(echo_server base fibers2 http_server_lib TRDP::gperf)
 
 if (WITH_AWS_CLOUD)
   add_executable(s3_demo s3_demo.cc)
-  if (WITH_AWS)
-    target_compile_definitions(s3_demo PRIVATE WITH_AWS)
-    cxx_link(s3_demo base awsv2_lib aws_cloud_lib)
-  else()
-    cxx_link(s3_demo base aws_cloud_lib)
-  endif()
+  cxx_link(s3_demo base aws_cloud_lib)
 endif()
 
 # gcs_demo links gcp_lib, which is only built when WITH_GCP is ON.

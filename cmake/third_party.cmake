@@ -29,14 +29,30 @@ Include(FetchContent)
 
 option (WITH_UNWIND "Enable libunwind support" ON)
 option (WITH_GPERF "Compile with gperf" ON)
-option (WITH_AWS "Include AWS client for working with S3 files" ON)
 option (WITH_GCP "Include GCP client for working with GCP" ON)
 option (WITH_AWS_CLOUD "Enable AWS cloud support" ON)
-option (LEGACY_GLOG "whether to use legacy glog library" ON)
+
+find_package(Threads REQUIRED)
+if(HELIO_SHARED_DEPS AND NOT HELIO_DEPS_BOOTSTRAP)
+  include("${CMAKE_CURRENT_LIST_DIR}/boost.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/shared_dependencies.cmake")
+endif()
+
+if(HELIO_DEPS_BOOTSTRAP)
+  set(ABSL_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+endif()
 
 
-set(THIRD_PARTY_LIB_DIR "${THIRD_PARTY_DIR}/libs")
-file(MAKE_DIRECTORY ${THIRD_PARTY_LIB_DIR})
+if(HELIO_SHARED_DEPS AND NOT HELIO_DEPS_BOOTSTRAP)
+  set(THIRD_PARTY_LIB_DIR "${_helio_prefix}/third_party")
+elseif(HELIO_DEPS_BOOTSTRAP)
+  set(THIRD_PARTY_LIB_DIR "${CMAKE_INSTALL_PREFIX}/third_party")
+else()
+  set(THIRD_PARTY_LIB_DIR "${THIRD_PARTY_DIR}/libs")
+endif()
+if(NOT HELIO_SHARED_DEPS OR HELIO_DEPS_BOOTSTRAP)
+  file(MAKE_DIRECTORY ${THIRD_PARTY_LIB_DIR})
+endif()
 
 set(THIRD_PARTY_CXX_FLAGS "-std=c++17 -O3 -DNDEBUG -fPIC -fno-stack-protector")
 
@@ -60,8 +76,6 @@ else()
   # Linux/other platforms - assume GCC support
   set(THIRD_PARTY_CXX_FLAGS "${THIRD_PARTY_CXX_FLAGS} -fno-stack-clash-protection")
 endif()
-
-find_package(Threads REQUIRED)
 
 function(add_third_party name)
   set(options SHARED)
@@ -130,7 +144,16 @@ function(add_third_party name)
     endif(parsed_SHARED)
   endif()
 
-  ExternalProject_Add(${name}_project
+  if(NOT HELIO_SHARED_DEPS OR HELIO_DEPS_BOOTSTRAP)
+    set(_launcher_args "")
+    foreach(_lang C CXX)
+      if(DEFINED CMAKE_${_lang}_COMPILER_LAUNCHER)
+        string(REPLACE ";" "__HELIO_LIST_SEPARATOR__" _launcher
+               "${CMAKE_${_lang}_COMPILER_LAUNCHER}")
+        list(APPEND _launcher_args "-DCMAKE_${_lang}_COMPILER_LAUNCHER:STRING=${_launcher}")
+      endif()
+    endforeach()
+    ExternalProject_Add(${name}_project
     # DOWNLOAD_DIR must differ from SOURCE_DIR (=_DIR): the downloader removes
     # EXTRACT_DIR (=_DIR) while the step runs with DOWNLOAD_DIR as its CWD.
     DOWNLOAD_DIR ${THIRD_PARTY_DIR}
@@ -153,8 +176,7 @@ function(add_third_party name)
 
     CMAKE_GENERATOR "Unix Makefiles"
     BUILD_BYPRODUCTS ${LIB_FILES}
-    # LIST_SEPARATOR | # Use the alternate list separator.
-    # Can not use | because we use it inside sh/install_cmd
+    LIST_SEPARATOR __HELIO_LIST_SEPARATOR__
 
     # we need those CMAKE_ARGS for cmake based 3rd party projects.
     # CMAKE_ARCHIVE_OUTPUT_DIRECTORY is for static libs
@@ -166,12 +188,16 @@ function(add_third_party name)
         -DBUILD_TESTING=OFF
         "-DCMAKE_C_FLAGS:STRING=-O3" -DCMAKE_CXX_FLAGS=${THIRD_PARTY_CXX_FLAGS}
         -DCMAKE_INSTALL_PREFIX:PATH=${INSTALL_ROOT}
+        ${_launcher_args}
         ${piped_CMAKE_ARGS}
     ${parsed_UNPARSED_ARGUMENTS}
-  )
+    )
+  endif()
 
   string(TOUPPER ${name} uname)
-  file(MAKE_DIRECTORY ${INSTALL_ROOT}/include)
+  if(NOT HELIO_SHARED_DEPS OR HELIO_DEPS_BOOTSTRAP)
+    file(MAKE_DIRECTORY ${INSTALL_ROOT}/include)
+  endif()
 
   set("${uname}_INCLUDE_DIR" "${INSTALL_ROOT}/include" PARENT_SCOPE)
   if (LIB_TYPE)
@@ -183,13 +209,17 @@ function(add_third_party name)
         STRING(REGEX REPLACE "^lib" "" tname ${base_name})
 
         add_library(TRDP::${tname} ${LIB_TYPE} IMPORTED)
-        add_dependencies(TRDP::${tname} ${name}_project)
+        if(TARGET ${name}_project)
+          add_dependencies(TRDP::${tname} ${name}_project)
+        endif()
         set_target_properties(TRDP::${tname} PROPERTIES IMPORTED_LOCATION ${_file}
                               INTERFACE_INCLUDE_DIRECTORIES ${INSTALL_ROOT}/include)
       endforeach(_file)
     else()
         add_library(TRDP::${name} ${LIB_TYPE} IMPORTED)
-        add_dependencies(TRDP::${name} ${name}_project)
+        if(TARGET ${name}_project)
+          add_dependencies(TRDP::${name} ${name}_project)
+        endif()
         set_target_properties(TRDP::${name} PROPERTIES IMPORTED_LOCATION ${LIB_FILES}
                               INTERFACE_INCLUDE_DIRECTORIES ${INSTALL_ROOT}/include)
     endif()
@@ -227,6 +257,7 @@ function(fetch_tarball_with_retry name url dest)
   endif()
 endfunction()
 
+if(NOT HELIO_SHARED_DEPS OR HELIO_DEPS_BOOTSTRAP)
 set(GTEST_VERSION 1.17.0)
 set(GTEST_RELEASE_URL "https://github.com/google/googletest/releases/download/v${GTEST_VERSION}/googletest-${GTEST_VERSION}.tar.gz")
 set(GTEST_ARCHIVE_URL "https://github.com/google/googletest/archive/v${GTEST_VERSION}.tar.gz")
@@ -260,7 +291,11 @@ if (NOT benchmark_POPULATED)
     FetchContent_Populate(benchmark)
     set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "")
     set(BENCHMARK_ENABLE_EXCEPTIONS OFF CACHE BOOL "")
-    set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "")
+    if(HELIO_DEPS_BOOTSTRAP)
+      set(BENCHMARK_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+    else()
+      set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "")
+    endif()
     set(BENCHMARK_ENABLE_LIBPFM OFF CACHE BOOL "")
     set(BENCHMARK_INSTALL_DOCS OFF CACHE BOOL "")
     set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "")
@@ -297,64 +332,8 @@ if(NOT abseil_cpp_POPULATED)
   set(CMAKE_CXX_FLAGS_RELEASE ${CMAKE_CXX_FLAGS_RELEASE_OLD})
 endif()
 
-if (LEGACY_GLOG)
-  set(FETCHCONTENT_UPDATES_DISCONNECTED_GLOG ON CACHE BOOL "")
-
-  FetchContent_Declare(
-    glog
-    GIT_REPOSITORY https://github.com/romange/glog
-    GIT_TAG Absl
-
-    GIT_PROGRESS    TRUE
-    GIT_SHALLOW     TRUE
-  )
-
-  FetchContent_GetProperties(glog)
-  if (NOT glog_POPULATED)
-      FetchContent_Populate(glog)
-
-    # There are bugs with libunwind on aarch64
-    # Also there is something fishy with pthread_rw_lock on aarch64 - glog sporadically fails
-    # inside pthreads code.
-    if (${CMAKE_SYSTEM_PROCESSOR} STREQUAL "aarch64")
-      set(WITH_UNWIND OFF  CACHE BOOL "")
-      set(HAVE_RWLOCK OFF  CACHE BOOL "")
-    endif()
-
-      set(WITH_GTEST OFF CACHE BOOL "")
-      set(BUILD_TESTING OFF CACHE BOOL "")
-
-      set(HAVE_LIB_GFLAGS OFF CACHE BOOL "")
-      set(WITH_GFLAGS OFF CACHE BOOL "")
-      set(WITH_ABSL ON  BOOL "")
-      add_subdirectory(${glog_SOURCE_DIR} ${glog_BINARY_DIR})
-
-      set_property(TARGET glog APPEND PROPERTY
-                  INCLUDE_DIRECTORIES $<TARGET_PROPERTY:absl::flags,INTERFACE_INCLUDE_DIRECTORIES>)
-  endif()
-
-  target_link_libraries(glog PRIVATE $<BUILD_INTERFACE:absl::flags>)
+include("${CMAKE_CURRENT_LIST_DIR}/boost.cmake")
 endif()
-
-find_package(Boost CONFIG REQUIRED)
-Message(STATUS "Found Boost ${Boost_LIBRARY_DIRS} ${Boost_LIB_VERSION} ${Boost_VERSION}")
-
-if(Boost_VERSION_MAJOR EQUAL 1 AND Boost_VERSION_MINOR LESS 89)
-  find_package(Boost CONFIG REQUIRED COMPONENTS context system)
-else()
-  find_package(Boost CONFIG QUIET COMPONENTS context)
-  find_package(Boost MODULE QUIET COMPONENTS system)
-  if(NOT TARGET Boost::system)
-    add_library(Boost::system INTERFACE IMPORTED)
-    if(Boost_INCLUDE_DIRS)
-      target_include_directories(Boost::system INTERFACE "${Boost_INCLUDE_DIRS}")
-    endif()
-    target_compile_definitions(Boost::system INTERFACE BOOST_ERROR_CODE_HEADER_ONLY)
-    message(STATUS "Using header-only Boost::system (BOOST_ERROR_CODE_HEADER_ONLY)")
-  endif()
-endif()
-
-add_definitions(-DBOOST_BEAST_SEPARATE_COMPILATION -DBOOST_ASIO_SEPARATE_COMPILATION)
 
 # Optionally include gperf
 if (WITH_GPERF)
@@ -415,49 +394,21 @@ add_third_party(
 )
 
 
-add_third_party(
-  uring
-  URL https://github.com/axboe/liburing/archive/refs/tags/liburing-2.13.tar.gz
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_third_party(
+    uring
+    URL https://github.com/axboe/liburing/archive/refs/tags/liburing-2.15.tar.gz
 
-  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=${THIRD_PARTY_LIB_DIR}/uring
-  BUILD_COMMAND make -C src
-  BUILD_IN_SOURCE 1
-)
+    CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=${THIRD_PARTY_LIB_DIR}/uring
+    BUILD_COMMAND make -C src
+    BUILD_IN_SOURCE 1
+  )
+endif()
 
 add_third_party(
   pugixml
   URL https://github.com/zeux/pugixml/archive/refs/tags/v1.15.tar.gz
 )
-
-if (WITH_AWS)
-  set (AWS_PATCH_COMMAND patch -p1 -d ${THIRD_PARTY_DIR}/aws/ -i ${CMAKE_CURRENT_LIST_DIR}/../patches/aws-sdk-cpp-1.11.717.patch)
-  set(AWS_CMAKE_PASS_FLAGS "-DBUILD_ONLY=s3 -DNO_HTTP_CLIENT=ON -DENABLE_TESTING=OFF  -DENABLE_CURL_LOGGING=OFF -DAUTORUN_UNIT_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DAWS_SDK_WARNINGS_ARE_ERRORS=OFF -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POLICY_VERSION_MINIMUM=3.5")
-
-  if (OPENSSL_CRYPTO_LIBRARY AND OPENSSL_INCLUDE_DIR)
-    string(APPEND AWS_CMAKE_PASS_FLAGS " -Dcrypto_LIBRARY=${OPENSSL_CRYPTO_LIBRARY} -Dcrypto_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}")
-    string(APPEND AWS_CMAKE_PASS_FLAGS " -DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_CRYPTO_LIBRARY} -DOPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}")
-    if (OPENSSL_SSL_LIBRARY)
-      string(APPEND AWS_CMAKE_PASS_FLAGS " -DOPENSSL_SSL_LIBRARY=${OPENSSL_SSL_LIBRARY}")
-    endif()
-  elseif (EXISTS "/usr/local/ssl/lib/libcrypto.a" AND EXISTS "/usr/local/ssl/include")
-    string(APPEND AWS_CMAKE_PASS_FLAGS " -Dcrypto_LIBRARY=/usr/local/ssl/lib/libcrypto.a -Dcrypto_INCLUDE_DIR=/usr/local/ssl/include")
-    string(APPEND AWS_CMAKE_PASS_FLAGS " -DOPENSSL_CRYPTO_LIBRARY=/usr/local/ssl/lib/libcrypto.a -DOPENSSL_INCLUDE_DIR=/usr/local/ssl/include")
-    if (EXISTS "/usr/local/ssl/lib/libssl.a")
-      string(APPEND AWS_CMAKE_PASS_FLAGS " -DOPENSSL_SSL_LIBRARY=/usr/local/ssl/lib/libssl.a")
-    endif()
-  endif()
-
-  add_third_party(
-    aws
-    GIT_REPOSITORY https://github.com/aws/aws-sdk-cpp.git
-    GIT_TAG 1.11.717
-    GIT_SHALLOW TRUE
-    GIT_CONFIG      submodule.recurse=1 submodule.fetchJobs=10
-    PATCH_COMMAND "${AWS_PATCH_COMMAND}"
-    CMAKE_PASS_FLAGS "${AWS_CMAKE_PASS_FLAGS}"
-    LIB libaws-cpp-sdk-s3.a libaws-cpp-sdk-core.a libaws-crt-cpp.a libaws-c-mqtt.a libaws-c-event-stream.a libaws-c-s3.a libaws-c-auth.a  libaws-c-http.a libaws-c-io.a libs2n.a libaws-c-compression.a libaws-c-cal.a libaws-c-sdkutils.a libaws-checksums.a libaws-c-common.a
-  )
-endif()
 
 add_third_party(
   rapidjson
@@ -493,7 +444,9 @@ add_third_party(
 )
 
 add_library(TRDP::rapidjson INTERFACE IMPORTED)
-add_dependencies(TRDP::rapidjson rapidjson_project)
+if(TARGET rapidjson_project)
+  add_dependencies(TRDP::rapidjson rapidjson_project)
+endif()
 set_target_properties(TRDP::rapidjson PROPERTIES
                       INTERFACE_INCLUDE_DIRECTORIES "${RAPIDJSON_INCLUDE_DIR}")
 
@@ -508,7 +461,9 @@ if (APPLE)
 endif()
 
 add_library(TRDP::expected INTERFACE IMPORTED)
-add_dependencies(TRDP::expected expected_project)
+if(TARGET expected_project)
+  add_dependencies(TRDP::expected expected_project)
+endif()
 set_target_properties(TRDP::expected PROPERTIES
                       INTERFACE_INCLUDE_DIRECTORIES "${EXPECTED_INCLUDE_DIR}")
 target_compile_definitions(TRDP::expected INTERFACE nsel_CONFIG_NO_NODISCARD=OFF)

@@ -9,16 +9,8 @@ NC=$'\e[0m'
 RED=$'\e[0;31m'
 GREEN=$'\e[0;32m'
 
-# Accumulates extra -D flags for cmake: the ccache launcher below (auto-detected)
-# plus any -D* the user passes on the command line.
+# Accumulates extra -D flags passed on the command line.
 CMAKE_EXTRA=()
-
-# Use ccache as the compiler launcher when present — speeds up incremental builds.
-CCACHE_BIN=$(command -v ccache)
-if [ -x "$CCACHE_BIN" ]; then
-  echo "Using launcher $CCACHE_BIN"
-  CMAKE_EXTRA+=("-DCMAKE_CXX_COMPILER_LAUNCHER=$CCACHE_BIN")
-fi
 
 # We can't assume a specific compiler is installed, so check for both GCC and Clang
 if command -v g++ >/dev/null 2>&1; then

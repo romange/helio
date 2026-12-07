@@ -1,21 +1,18 @@
 add_library(base cpu_features.cc hash.cc histogram.cc init.cc logging.cc file_log_sink.cc
     proc_util.cc pthread_utils.cc varz_node.cc cuckoo_map.cc io_buf.cc segment_pool.cc)
 
-if (LEGACY_GLOG)
-  set(LOG_LIBS glog::glog)
-else()
+# Retain this public definition for downstream projects migrating from glog.
+target_compile_definitions(base PUBLIC USE_ABSL_LOG=1)
 
-  target_compile_definitions(base PUBLIC -DUSE_ABSL_LOG=1)
-  if (APPLE)
-    # Apple ld has no --whole-archive; force_load archives kept only by static init.
-    set(LOG_LIBS absl::check absl::log
-        "-Wl,-force_load,$<TARGET_FILE:absl::log_flags>"
-        "-Wl,-force_load,$<TARGET_FILE:absl::log_initialize>"
-        absl::log_flags absl::log_initialize)
-  else()
-    set(LOG_LIBS absl::check absl::log -Wl,--whole-archive absl::log_flags
-        absl::log_initialize -Wl,--no-whole-archive)
-  endif()
+if (APPLE)
+  # Apple ld has no --whole-archive; force_load archives kept only by static init.
+  set(LOG_LIBS absl::check absl::log
+      "-Wl,-force_load,$<TARGET_FILE:absl::log_flags>"
+      "-Wl,-force_load,$<TARGET_FILE:absl::log_initialize>"
+      absl::log_flags absl::log_initialize)
+else()
+  set(LOG_LIBS absl::check absl::log -Wl,--whole-archive absl::log_flags
+      absl::log_initialize -Wl,--no-whole-archive)
 endif()
 
 cxx_link(base ${LOG_LIBS} absl::flags_parse

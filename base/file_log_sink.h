@@ -1,15 +1,11 @@
 // Copyright 2024, Beeri 15.  All rights reserved.
 // Author: Roman Gershman (romange@gmail.com)
 //
-// Absl LogSink that writes to per-severity log files, mirroring glog behavior.
+// Absl LogSink that writes to per-severity log files.
 // Files are named: <program>.<user>.<SEVERITY>.<yyyymmdd-HHMMSS>.<pid>.log
 // A message at severity S is written to all files with severity <= S
 // (e.g. ERROR goes to ERROR + WARNING + INFO files).
-// Only compiled when USE_ABSL_LOG is defined.
-
 #pragma once
-
-#ifdef USE_ABSL_LOG
 
 #include <absl/log/log_sink.h>
 #include <absl/time/time.h>
@@ -77,5 +73,3 @@ class FileLogSink : public absl::LogSink {
 };
 
 }  // namespace base
-
-#endif  // USE_ABSL_LOG

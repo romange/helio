@@ -54,6 +54,25 @@ required locking while helio fibers use a lockless queue.
    ```
    *third_party* folder is checked out under build directories.
 
+   To reuse built dependencies between worktrees, opt in when configuring each worktree:
+
+   ```bash
+   ./blaze.sh -DHELIO_SHARED_DEPS=ON
+   ```
+
+   The first configuration builds all enabled dependencies in `~/.cache/helio/deps` (or
+   `$XDG_CACHE_HOME/helio/deps`); matching configurations reuse them. Set
+   `-DHELIO_SHARED_DEPS_DIR=/path/to/cache` to choose another location. Each worktree
+   still needs its own build directory. This mode currently supports top-level,
+   single-configuration builds without PGO or custom toolchains.
+   The initial dependency build uses up to 8 parallel jobs by default; set
+   `CMAKE_BUILD_PARALLEL_LEVEL` to choose another limit.
+   CMake uses `ccache` for C and C++ compilation when available, unless a compiler
+   launcher is explicitly set. Set both `CMAKE_C_COMPILER_LAUNCHER` and
+   `CMAKE_CXX_COMPILER_LAUNCHER` to empty values to disable it.
+   The build uses Abseil logging and the native AWS S3 implementation. After
+   upgrading system libraries or headers, remove the cache and reconfigure each worktree.
+
    Then, from 2 tabs run:
 
    ```bash
@@ -89,8 +108,9 @@ Every http-powered backend has integrated CPU profiling capabilities using [gper
 Profiling can be triggered in prod using magic-url commands. Enabled profiling usually has a very minimal impact on CPU performance of the running backend.
 
 ### Logging
-Logging is based on Google's [glog library](https://github.com/google/glog). The library is very reliable, performant, and solid. It has many features that allow resilient backend development.
-Unfortunately, Google's version has some bugs, which I fixed (waiting for review...), so I use my own fork. Glog library gives me the ability to control the logging levels of a backend at run-time without restarting it.
+Logging uses Abseil's logging library, with per-severity log files and runtime verbosity controls.
+The `s3_demo` example uses Helio's native S3 implementation; the AWS SDK-backed implementation
+has been removed.
 
 ## Tests
 ASYNC uses a googletest+gmock unit-test environment.
