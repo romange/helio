@@ -140,6 +140,9 @@ if(HELIO_SHARED_DEPS_EXTRA_FILE)
     get_filename_component(_absolute_path "${_path}" ABSOLUTE
                            BASE_DIR "${_extra_root}")
     file(RELATIVE_PATH _path "${_extra_root}" "${_absolute_path}")
+    if(_path STREQUAL "")
+      set(_path ".")
+    endif()
     list(APPEND _extra_paths "${_path}")
     if(IS_DIRECTORY "${_extra_root}/${_path}")
       file(GLOB_RECURSE _extra_files RELATIVE "${_extra_root}"

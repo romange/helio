@@ -109,6 +109,10 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/entry" "${{_helio_entry}}")
         )
         == first
     )
+    root = configure("root", "one", extra_args=["-DHELIO_SHARED_DEPS_EXTRA_PATHS=."])
+    assert (root / "consumer/deps/extra.cmake").is_file()
+    assert (root / "consumer/CMakeLists.txt").is_file()
+    assert configure("root-again", "one", extra_args=["-DHELIO_SHARED_DEPS_EXTRA_PATHS=./"]) == root
     custom = configure(
         "custom",
         "one",
