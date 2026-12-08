@@ -1,8 +1,10 @@
 add_subdirectory(pingserver)
 add_subdirectory(redis_dict)
 
-add_executable(raw_echo_server raw_echo_server.cc)
-cxx_link(raw_echo_server base fibers2 TRDP::uring TRDP::gperf)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(raw_echo_server raw_echo_server.cc)
+  cxx_link(raw_echo_server base fibers2 TRDP::uring TRDP::gperf)
+endif()
 
 add_executable(echo_server echo_server.cc)
 cxx_link(echo_server base fibers2 http_server_lib TRDP::gperf)

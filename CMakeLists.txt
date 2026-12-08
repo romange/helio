@@ -69,7 +69,7 @@ message(STATUS "PROJECT_SOURCE_DIR ${PROJECT_SOURCE_DIR} CMAKE_SOURCE_DIR ${CMAK
 # Load and set internal compiler logic (Flags, Sanitizers, Architecture)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(internal)    # Standards and flags first
-if(HELIO_DEPS_BOOTSTRAP AND DEFINED HELIO_BOOTSTRAP_CXX_STANDARD)
+if(HELIO_DEPS_BOOTSTRAP AND HELIO_BOOTSTRAP_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD "${HELIO_BOOTSTRAP_CXX_STANDARD}")
 endif()
 include(third_party) # Dependencies second

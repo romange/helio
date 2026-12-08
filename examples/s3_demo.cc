@@ -190,7 +190,8 @@ int main(int argc, char* argv[]) {
       cmd != "put-object") {
     LOG(ERROR) << "unknown command: " << cmd;
     if (cmd == "upload" || cmd == "download") {
-      LOG(ERROR) << "upload/download were removed; use put-object/get-object";
+      LOG(ERROR) << "upload/download were removed; use put-object/get-object. "
+                    "For HTTP endpoints, include the http:// scheme";
     }
     return 1;
   }

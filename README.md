@@ -64,7 +64,8 @@ required locking while helio fibers use a lockless queue.
    `$XDG_CACHE_HOME/helio/deps`); matching configurations reuse them. Set
    `-DHELIO_SHARED_DEPS_DIR=/path/to/cache` to choose another location. Each worktree
    still needs its own build directory. This mode supports single-configuration builds
-   without PGO or custom toolchains.
+   without PGO or custom toolchains. It rejects `-march=native`; on s390x, where that
+   is the default, set `-DMARCH_OPT=...` to an explicit CPU baseline shared by the hosts.
    The initial dependency build uses up to 8 parallel jobs by default; set
    `CMAKE_BUILD_PARALLEL_LEVEL` to choose another limit.
    CMake uses `ccache` for C and C++ compilation when available, unless a compiler
@@ -78,8 +79,9 @@ required locking while helio fibers use a lockless queue.
    (relative to that root), `HELIO_SHARED_DEPS_EXTRA_PATHS` (files and directories to
    copy and hash), and `HELIO_SHARED_DEPS_EXTRA_VARS` (configuration variables to
    pass and hash) before the include. The extra file must be included in the paths.
-   Its dependency definitions run both in the bootstrap and in the consuming build;
-   raw `ExternalProject_Add` calls must be suppressed in the consuming build.
+   Include the extra file in the consuming build after `third_party.cmake` as well:
+   its dependency definitions need to run in both builds. Raw `ExternalProject_Add`
+   calls must be suppressed in the consuming build.
 
    Then, from 2 tabs run:
 
