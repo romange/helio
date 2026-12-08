@@ -68,6 +68,17 @@ message(STATUS "PROJECT_SOURCE_DIR ${PROJECT_SOURCE_DIR} CMAKE_SOURCE_DIR ${CMAK
 
 # Load and set internal compiler logic (Flags, Sanitizers, Architecture)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+if(HELIO_DEPS_BOOTSTRAP)
+  add_compile_definitions(${HELIO_BOOTSTRAP_COMPILE_DEFINITIONS})
+  add_compile_options(${HELIO_BOOTSTRAP_COMPILE_OPTIONS})
+  add_link_options(${HELIO_BOOTSTRAP_LINK_OPTIONS})
+else()
+  # Capture parent settings before internal adds Helio's own options.
+  foreach(_property COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS)
+    get_directory_property(_helio_inherited_${_property} ${_property})
+  endforeach()
+  set(_helio_inherited_properties_captured TRUE)
+endif()
 include(internal)    # Standards and flags first
 if(HELIO_DEPS_BOOTSTRAP AND HELIO_BOOTSTRAP_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD "${HELIO_BOOTSTRAP_CXX_STANDARD}")
