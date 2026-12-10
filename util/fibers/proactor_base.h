@@ -201,6 +201,11 @@ class ProactorBase {
     // Number of times we called io_uring_submit_and_get_events(),
     // and number of SQES submitted.
     uint64_t uring_submit_calls = 0, uring_submit_sqes = 0;
+
+    // Zero-copy send counters (io_uring only).
+    uint64_t uring_zc_send_bytes = 0;
+    uint64_t uring_zc_copied_sends = 0;
+    uint64_t uring_zc_fallbacks = 0;
     Stats& operator+=(const Stats& other);
   };
 

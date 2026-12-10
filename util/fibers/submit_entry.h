@@ -165,11 +165,25 @@ class SubmitEntry {
     sqe_->msg_flags = flags;
   }
 
+  // Zero-copy send: the kernel posts a notification CQE once it no longer reads the pages.
+  void PrepSendZc(int fd, const void* buf, size_t len, unsigned flags, uint16_t zc_flags) {
+    PrepSend(fd, buf, len, flags);
+    sqe_->opcode = IORING_OP_SEND_ZC;
+    sqe_->ioprio = zc_flags;
+  }
+
   void PrepSendMsg(int fd, const struct msghdr* msg, unsigned flags) {
     PrepFd(IORING_OP_SENDMSG, fd);
     sqe_->addr = (__u64)msg;
     sqe_->len = 1;
     sqe_->msg_flags = flags;
+  }
+
+  // Zero-copy sendmsg: the kernel posts a notification CQE once it no longer reads the pages.
+  void PrepSendMsgZc(int fd, const struct msghdr* msg, unsigned flags, uint16_t zc_flags) {
+    PrepSendMsg(fd, msg, flags);
+    sqe_->opcode = IORING_OP_SENDMSG_ZC;
+    sqe_->ioprio = zc_flags;
   }
 
   void PrepConnect(int fd, const struct sockaddr* addr, socklen_t addrlen) {

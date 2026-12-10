@@ -84,6 +84,10 @@ class UringProactor : public ProactorBase {
     return !register_fds_.empty();
   }
 
+  bool HasSendZc() const {
+    return send_zc_f_;
+  }
+
   int ring_fd() const {
     return ring_.ring_fd;
   }
@@ -169,6 +173,8 @@ class UringProactor : public ProactorBase {
   void EpollDel(EpollIndex id);
 
  private:
+  friend class UringSocket;
+
   struct EpollEntry {
     EpollCB cb;
     int fd = -1;
@@ -221,7 +227,8 @@ class UringProactor : public ProactorBase {
   // SQ is empty and no task work or CQ overflow is pending. Otherwise we must
   // always enter the kernel.
   uint8_t taskrun_flag_f_ : 1;
-  uint8_t : 2;
+  uint8_t send_zc_f_ : 1;
+  uint8_t : 1;
 
   EventCount sqe_avail_;
 

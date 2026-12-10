@@ -70,7 +70,7 @@ void SigAction(int signal, siginfo_t*, void*) {
 __thread ProactorBase::TLInfo ProactorBase::tl_info_;
 
 ProactorBase::Stats& ProactorBase::Stats::operator+=(const Stats& other) {
-  static_assert(sizeof(Stats) == 8 * sizeof(uint64_t));
+  static_assert(sizeof(Stats) == 11 * sizeof(uint64_t));
 
   num_stalls += other.num_stalls;
   completions_fetches += other.completions_fetches;
@@ -80,6 +80,9 @@ ProactorBase::Stats& ProactorBase::Stats::operator+=(const Stats& other) {
   num_completions += other.num_completions;
   uring_submit_calls += other.uring_submit_calls;
   uring_submit_sqes += other.uring_submit_sqes;
+  uring_zc_send_bytes += other.uring_zc_send_bytes;
+  uring_zc_copied_sends += other.uring_zc_copied_sends;
+  uring_zc_fallbacks += other.uring_zc_fallbacks;
 
   return *this;
 }
