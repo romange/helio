@@ -552,6 +552,141 @@ TEST_P(FiberSocketTest, AsyncWrite) {
   proactor_->Await([&] { std::ignore = sock->Close(); });
 }
 
+#ifdef __linux__
+TEST_P(FiberSocketTest, WriteSomeZeroCopy) {
+  if (GetProactorType() != "uring") {
+    GTEST_SKIP() << "Zero-copy sends are supported only on uring";
+  }
+
+  const string payload(1 << 20, 'z');
+  const string tail = "tail-fallback";
+  unique_ptr<FiberSocketBase> sock;
+  unsigned calls = 0;
+
+  // Lease deleters may run after the test body returns if a check fails while notifications
+  // are pending, so they share ownership of the state they touch.
+  struct ReleaseState {
+    unsigned releases = 0;
+    EventCount ec;
+  };
+  auto state = make_shared<ReleaseState>();
+  auto make_lease = [state] {
+    return shared_ptr<void>(nullptr, [state](void*) {
+      ++state->releases;
+      state->ec.notify();
+    });
+  };
+  auto await_releases = [state](unsigned count) {
+    return state->ec.await_until([&] { return state->releases >= count; },
+                                 chrono::steady_clock::now() + 5s);
+  };
+
+  proactor_->Await([&] {
+    sock.reset(proactor_->CreateSocket());
+    ASSERT_FALSE(sock->Connect(listen_ep_));
+    accept_fb_.Join();
+    ASSERT_TRUE(conn_socket_);
+
+    string received(payload.size() + tail.size(), '\0');
+    size_t got = 0;
+    Fiber reader("reader", [&] {
+      while (got < received.size()) {
+        auto res = conn_socket_->Recv(io::MutableBytes(
+            reinterpret_cast<uint8_t*>(received.data()) + got, received.size() - got));
+        if (!res || *res == 0)
+          break;
+        got += *res;
+      }
+    });
+    // If a fatal assertion returns early, unblock and join the reader so that ~Fiber does not
+    // abort the test binary.
+    absl::Cleanup join_reader = [&] {
+      if (reader.IsJoinable()) {
+        ::shutdown(sock->native_handle(), SHUT_RDWR);
+        reader.Join();
+      }
+    };
+
+    auto* uring = static_cast<UringSocket*>(sock.get());
+    auto* uring_proactor = static_cast<UringProactor*>(proactor_.get());
+    const auto stats_before = proactor_->stats();
+
+    // Alternate single-iovec (PrepSendZc) and multi-iovec (PrepSendMsgZc).
+    for (size_t sent = 0; sent < payload.size();) {
+      const size_t rem = payload.size() - sent;
+      iovec vecs[2];
+      uint32_t vlen = 1;
+      if ((calls % 2) == 1 && rem > 1) {
+        size_t first = rem / 2;
+        vecs[0] = {const_cast<char*>(payload.data()) + sent, first};
+        vecs[1] = {const_cast<char*>(payload.data()) + sent + first, rem - first};
+        vlen = 2;
+      } else {
+        vecs[0] = {const_cast<char*>(payload.data()) + sent, rem};
+      }
+      ++calls;
+      auto res = uring->WriteSomeZeroCopy(vecs, vlen, make_lease());
+      ASSERT_TRUE(res) << res.error().message();
+      sent += *res;
+    }
+
+    // Timeout forces fallback to regular WriteSome and releases the lease before returning.
+    uring->set_timeout(5000);
+    for (size_t sent = 0; sent < tail.size();) {
+      iovec v{const_cast<char*>(tail.data()) + sent, tail.size() - sent};
+      // Track this lease on its own: notifications of earlier zero-copy sends may be
+      // dispatched while WriteSome is suspended, so `releases` can grow by more than one.
+      auto tail_released = make_shared<bool>(false);
+      shared_ptr<void> tail_lease(nullptr, [state, tail_released](void*) {
+        *tail_released = true;
+        ++state->releases;
+        state->ec.notify();
+      });
+      ++calls;
+      auto res = uring->WriteSomeZeroCopy(&v, 1, std::move(tail_lease));
+      ASSERT_TRUE(res) << res.error().message();
+      EXPECT_TRUE(*tail_released);
+      sent += *res;
+    }
+    uring->set_timeout(UINT32_MAX);
+
+    reader.Join();
+    EXPECT_EQ(got, payload.size() + tail.size());
+    EXPECT_EQ(received, payload + tail);
+
+    // Every call releases its lease once the peer acknowledges the data.
+    ASSERT_EQ(await_releases(calls), cv_status::no_timeout);
+    EXPECT_EQ(state->releases, calls);
+
+    const auto stats_after = proactor_->stats();
+    EXPECT_GE(stats_after.uring_zc_fallbacks, stats_before.uring_zc_fallbacks + 1);
+    if (uring_proactor->HasSendZc()) {
+      EXPECT_EQ(stats_after.uring_zc_send_bytes - stats_before.uring_zc_send_bytes, payload.size());
+      EXPECT_GT(stats_after.uring_zc_copied_sends, stats_before.uring_zc_copied_sends);
+    }
+
+    // A send the kernel rejects releases its lease: shut down the native socket directly so the
+    // request is submitted and fails with EPIPE. With IORING_CQE_F_MORE the release comes with
+    // the notification, possibly after the call returns.
+    ASSERT_EQ(0, ::shutdown(sock->native_handle(), SHUT_WR)) << strerror(errno);
+    iovec v{const_cast<char*>(payload.data()), 1};
+    ++calls;
+    auto res = uring->WriteSomeZeroCopy(&v, 1, make_lease());
+    ASSERT_FALSE(res);
+    EXPECT_EQ(res.error().value(), EPIPE) << res.error().message();
+    ASSERT_EQ(await_releases(calls), cv_status::no_timeout);
+    EXPECT_EQ(state->releases, calls);
+
+    // After Shutdown(SHUT_WR) the call fails locally and releases the lease before returning.
+    std::ignore = sock->Shutdown(SHUT_WR);
+    ++calls;
+    EXPECT_FALSE(uring->WriteSomeZeroCopy(&v, 1, make_lease()));
+    EXPECT_EQ(state->releases, calls);
+  });
+  proactor_->Await([&] { std::ignore = sock->Close(); });
+}
+#endif
+
 TEST_P(FiberSocketTest, UDS) {
   string path = base::GetTestTempPath("sock.uds");
   unlink(path.c_str());

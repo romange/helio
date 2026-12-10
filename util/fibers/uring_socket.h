@@ -6,6 +6,8 @@
 
 #include <liburing.h>
 
+#include <memory>
+
 #include "util/fiber_socket_base.h"
 #include "util/fibers/uring_proactor.h"
 
@@ -37,6 +39,68 @@ class UringSocket : public LinuxSocketBase {
   ABSL_MUST_USE_RESULT error_code Close() final;
 
   io::Result<size_t> WriteSome(const iovec* v, uint32_t len) override;
+
+  // Like WriteSome, but sends with IORING_OP_SEND_ZC / IORING_OP_SENDMSG_ZC. Returns once the
+  // kernel has accepted the bytes, but the kernel may keep reading the pages that `v` points to
+  // after that, until the peer acknowledges the data (it then posts a notification CQE). The
+  // iovec array itself is not needed after the call returns; only the data pages are.
+  //
+  // Lease semantics:
+  // `lease` is how the caller learns that the kernel is done with the pages. There is no
+  // completion callback: the call keeps its own reference to `lease` until the kernel no longer
+  // reads the pages, then drops it. Whatever runs when the *last* reference to the lease goes
+  // away (the owned object's destructor, or a custom deleter) is the "pages are free" signal.
+  //  * The pages must stay valid and unchanged until then. The caller may drop its own
+  //    references right after the call; the lease keeps whatever it owns alive.
+  //  * The release runs on whichever thread drops the last reference. Nothing moves it to a
+  //    particular thread. The call drops its own reference in one of two places:
+  //     - inside completion dispatch on this socket's proactor thread, when the kernel is done
+  //       (the usual zero-copy case);
+  //     - in the calling fiber before the call returns: on fallback to WriteSome (data copied),
+  //       and on most errors.
+  //    If the caller keeps a reference and drops it last, the release runs there instead, on
+  //    the caller's thread. So a deleter that touches thread-affine state (for example a
+  //    per-thread pool) must handle every one of these contexts. It must also be cheap and must
+  //    not block or suspend the fiber (no fb2::Mutex, no I/O), and must be safe to run
+  //    re-entrantly, inside this call.
+  //  * Proactor shutdown destroys pending completion callbacks, which releases their leases
+  //    even if the kernel has not posted the notification yet. Closing the socket does not
+  //    prevent this (see below). If the pages may be reused after release, stop sending and
+  //    wait, while the proactor still runs, until every outstanding lease has been released;
+  //    only then call Stop().
+  //  * On some errors the kernel still posts a notification, so the lease can be held after
+  //    WriteSomeZeroCopy returned an error. Do not assume an error means an immediate release.
+  //  * Reference counting composes: pass the same lease to several calls (partial writes, or
+  //    several sockets), and the release runs once, after the last of them is done. Prefer one
+  //    lease per buffer over one per call, since each new shared_ptr allocates a control block.
+  //  * The lease is deliberately required. An empty lease (`{}` or `nullptr`) has no control
+  //    block, so nothing is signalled. Pass one explicitly only for pages that live for the
+  //    whole process (string literals, global constants). Closing the socket is not enough:
+  //    sent data may stay in the retransmit queue, and the kernel reads it until it is freed.
+  //
+  // Any shared_ptr<T> converts to shared_ptr<const void> and shares T's control block, which
+  // remembers how to destroy the real T. So the void-typed lease destroys T correctly.
+  // Examples:
+  //
+  //   // 1. The lease owns the buffer; it is freed once the kernel is done with it.
+  //   auto buf = std::make_shared<std::string>(std::move(data));
+  //   iovec v{buf->data(), buf->size()};
+  //   auto res = sock->WriteSomeZeroCopy(&v, 1, std::move(buf));
+  //
+  //   // 2. Null pointer with a custom deleter: owns nothing, runs an action on release.
+  //   //    Not the same as an empty lease: it has a control block, so the deleter runs.
+  //   std::shared_ptr<void> lease(nullptr, [pool, id](void*) { pool->Return(id); });
+  //   auto res = sock->WriteSomeZeroCopy(&v, 1, std::move(lease));
+  //
+  //   // 3. Aliasing constructor: keep a larger owner alive while pointing at a slice of it.
+  //   std::shared_ptr<const void> lease(block_owner, slice_ptr);
+  //   auto res = sock->WriteSomeZeroCopy(&v, 1, std::move(lease));
+  //
+  // Falls back to WriteSome when zero-copy is unsupported (older kernels, UDS, socket timeout
+  // set) or rejected (ENOBUFS, EOPNOTSUPP, EINVAL).
+  // Zero-copy byte, copy, and fallback counts are recorded in ProactorBase::stats().
+  ABSL_MUST_USE_RESULT Result<size_t> WriteSomeZeroCopy(const iovec* v, uint32_t len,
+                                                        std::shared_ptr<const void> lease);
   void AsyncWriteSome(const iovec* v, uint32_t len, io::AsyncProgressCb cb) override;
   void AsyncReadSome(const iovec* v, uint32_t len, io::AsyncProgressCb cb) override;
 

@@ -234,7 +234,8 @@ auto UringSocket::WriteSome(const iovec* ptr, uint32_t len) -> Result<size_t> {
   ssize_t res = 0;
   VSOCK(2) << "WriteSome [" << fd << "] " << len;
 
-  if (len == 1) {
+  // The SEND sqe holds a 32-bit length, so larger single buffers go through SENDMSG.
+  if (len == 1 && ptr->iov_len <= UINT32_MAX) {
     while (true) {
       FiberCall fc(proactor, timeout());
       fc->PrepSend(fd, ptr->iov_base, ptr->iov_len, MSG_NOSIGNAL);
@@ -251,7 +252,7 @@ auto UringSocket::WriteSome(const iovec* ptr, uint32_t len) -> Result<size_t> {
 
       break;
     }
-  } else {  // len > 1
+  } else {  // len > 1, or one buffer larger than 4GiB
     msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = const_cast<iovec*>(ptr);
@@ -279,6 +280,127 @@ auto UringSocket::WriteSome(const iovec* ptr, uint32_t len) -> Result<size_t> {
   VSOCK(1) << "Error " << ec << " on " << RemoteEndpoint();
 
   return make_unexpected(std::move(ec));
+}
+
+auto UringSocket::WriteSomeZeroCopy(const iovec* ptr, uint32_t len,
+                                    std::shared_ptr<const void> lease) -> Result<size_t> {
+  DCHECK_GT(len, 0U);
+  DCHECK_GE(fd_, 0);
+
+  if (fd_ & IS_WR_SHUTDOWN) {
+    return MakeUnexpected(errc::connection_aborted);
+  }
+
+  Proactor* proactor = GetProactor();
+  DCHECK(ProactorBase::me() == proactor);
+
+  if (!proactor->HasSendZc() || timeout() != UINT32_MAX || IsUDS()) {
+    ++proactor->stats_.uring_zc_fallbacks;
+    return WriteSome(ptr, len);
+  }
+
+  int fd = ShiftedFd();
+  const bool single_vec = (len == 1 && ptr->iov_len <= UINT32_MAX);
+  msghdr msg{};
+  if (!single_vec) {
+    msg.msg_iov = const_cast<iovec*>(ptr);
+    msg.msg_iovlen = len;
+  }
+
+  // Result of one zero-copy send attempt. Lives on the issuing fiber's stack, like FiberCall.
+  struct ZeroCopyResult {
+    detail::FiberInterface* me = nullptr;
+    int res = 0;
+    bool done = false;
+
+    // Set by the callback when the fiber may still need the pages after the first CQE.
+    std::shared_ptr<const void> lease{};
+  };
+
+  detail::FiberInterface* me = detail::FiberActive();
+  VSOCK(2) << "WriteSomeZeroCopy [" << fd << "] " << len;
+
+  while (true) {
+    ZeroCopyResult result{me};
+
+    // The callback owns the lease until its final CQE: the notification, or the first CQE when
+    // it has no IORING_CQE_F_MORE. `r` is valid only for the first CQE: the kernel posts it
+    // before the notification, and the fiber stays suspended until it arrives. The notification
+    // branch must never touch `r`, since the fiber may have returned by then.
+    auto cb = [r = &result, lease = std::move(lease)](detail::FiberInterface* current, IoResult res,
+                                                      uint32_t flags, uint32_t) mutable noexcept {
+      if (flags & IORING_CQE_F_NOTIF) {
+        if ((uint32_t(res) & IORING_NOTIF_USAGE_ZC_COPIED) != 0) {
+          ++static_cast<Proactor*>(ProactorBase::me())->stats_.uring_zc_copied_sends;
+        }
+        return;
+      }
+
+      const bool has_more = (flags & IORING_CQE_F_MORE) != 0;
+      r->res = res;
+      r->done = true;
+
+      if (!has_more) {
+        // Final CQE: this callback is destroyed next. Hand the lease to the fiber for a retry.
+        r->lease = std::move(lease);
+        if (res > 0) {
+          ++static_cast<Proactor*>(ProactorBase::me())->stats_.uring_zc_copied_sends;
+        }
+      } else if (res < 0) {
+        // The notification may arrive while the fiber retries or falls back to WriteSome,
+        // which still reads the pages. The successful path needs no extra reference.
+        r->lease = lease;
+      }
+      detail::ActivateSameThread(current, r->me);
+    };
+
+    SubmitEntry se = proactor->GetSubmitEntry(std::move(cb));
+    if (single_vec) {
+      se.PrepSendZc(fd, ptr->iov_base, ptr->iov_len, MSG_NOSIGNAL, IORING_SEND_ZC_REPORT_USAGE);
+    } else {
+      se.PrepSendMsgZc(fd, &msg, MSG_NOSIGNAL, IORING_SEND_ZC_REPORT_USAGE);
+    }
+    se.sqe()->flags |= register_flag();
+
+    do {
+      me->Suspend();
+      LOG_IF(DFATAL, !result.done) << "Woken up by the wrong notifier";
+    } while (!result.done);
+
+    if (result.res >= 0) {
+      proactor->stats_.uring_zc_send_bytes += result.res;
+      return result.res;
+    }
+
+    int err = -result.res;
+    DVSOCK(2) << "WriteSomeZeroCopy got " << result.res;
+    if (err == EAGAIN) {  // EAGAIN can happen in case of CQ overflow.
+      lease = std::move(result.lease);
+      continue;
+    }
+
+    // Errors from sock_sendmsg arrive with IORING_CQE_F_MORE set, so fall back regardless
+    // of has_more. `result.lease` keeps the pages alive while WriteSome copies the data.
+    if (err == EOPNOTSUPP || err == ENOBUFS) {
+      ++proactor->stats_.uring_zc_fallbacks;
+      return WriteSome(ptr, len);
+    }
+
+    if (err == EINVAL) {
+      // EINVAL may mean the kernel rejects ZC at runtime, or that the request itself is
+      // invalid. Stop using ZC on this proactor only if a regular send succeeds.
+      ++proactor->stats_.uring_zc_fallbacks;
+      auto res = WriteSome(ptr, len);
+      if (res) {
+        proactor->send_zc_f_ = 0;
+      }
+      return res;
+    }
+
+    error_code ec(err, system_category());
+    VSOCK(1) << "Error " << ec << " on " << RemoteEndpoint();
+    return make_unexpected(std::move(ec));
+  }
 }
 
 void UringSocket::AsyncWriteSome(const iovec* v, uint32_t len, io::AsyncProgressCb cb) {

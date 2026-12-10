@@ -178,6 +178,7 @@ void UringProactor::Init(unsigned pool_index, size_t ring_size, int wq_fd) {
   bundle_f_ = 0;
   incremental_buf_ring_f_ = 0;
   taskrun_flag_f_ = 0;
+  send_zc_f_ = 0;
 
   // If we setup flags that kernel does not recognize, it fails the setup call.
   if (kver.kernel > 5 || (kver.kernel == 5 && kver.major >= 19)) {
@@ -230,6 +231,10 @@ void UringProactor::Init(unsigned pool_index, size_t ring_size, int wq_fd) {
   io_uring_probe* uring_probe = io_uring_get_probe_ring(&ring_);
 
   msgring_supported_f_ = io_uring_opcode_supported(uring_probe, IORING_OP_MSG_RING);
+  // IORING_SEND_ZC_REPORT_USAGE was added in Linux 6.2.
+  send_zc_f_ = (kver.kernel > 6 || (kver.kernel == 6 && kver.major >= 2)) &&
+               io_uring_opcode_supported(uring_probe, IORING_OP_SEND_ZC) &&
+               io_uring_opcode_supported(uring_probe, IORING_OP_SENDMSG_ZC);
   io_uring_free_probe(uring_probe);
   VLOG_IF(1, msgring_supported_f_) << "msgring supported!";
 
