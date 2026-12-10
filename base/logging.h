@@ -4,8 +4,6 @@
 
 #pragma once
 
-#ifdef USE_ABSL_LOG
-
 #include <absl/log/absl_check.h>
 #include <absl/log/absl_log.h>
 #include <absl/log/globals.h>
@@ -13,6 +11,7 @@
 #include <absl/log/vlog_is_on.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define CHECK ABSL_CHECK
@@ -58,21 +57,12 @@ class ConsoleLogSink : public absl::LogSink {
 
 std::vector<std::string> GetLoggingDirectories();
 
-// Apply legacy GLOG_* defaults before parsing command-line flags.
+// Apply compatible GLOG_* environment defaults before parsing command-line flags.
 void InitLoggingFlagsFromEnv();
 
 }  // namespace base
 
 #define CONSOLE_INFO ABSL_LOG(INFO).ToSinkAlso(base::ConsoleLogSink::instance())
-
-#else
-#include <glog/logging.h>
-
-#define CONSOLE_INFO LOG_TO_SINK(base::ConsoleLogSink::instance(), INFO)
-
-#endif
-
-#include <string>
 
 namespace base {
 
@@ -82,8 +72,6 @@ std::string ProgramBaseName();
 
 std::string MyUserName();
 
-#ifdef USE_ABSL_LOG
-
 inline void FlushLogs() {
   absl::FlushLogSinks();
 }
@@ -92,29 +80,6 @@ inline int SetVLogLevel(std::string_view module_pattern, int log_level) {
   return absl::SetVLogLevel(module_pattern, log_level);
 }
 
-#else
-
-inline void FlushLogs() {
-  google::FlushLogFiles(google::INFO);
-}
-
-inline std::vector<std::string> GetLoggingDirectories() {
-  return google::GetLoggingDirectories();
-}
-
-inline int SetVLogLevel(std::string_view module_pattern, int log_level) {
-  return google::SetVLOGLevel(module_pattern.data(), log_level);
-}
-
-class ConsoleLogSink : public google::LogSink {
- public:
-  virtual void send(google::LogSeverity severity, const char* full_filename,
-                    const char* base_filename, int line, const struct ::tm* tm_time,
-                    const char* message, size_t message_len) override;
-
-  static ConsoleLogSink* instance();
-};
-#endif
 extern const char* kProgramName;
 
 }  // namespace base

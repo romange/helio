@@ -14,7 +14,6 @@
         "cmake.configureArgs": [
           "-DUSE_MOLD=ON",
           "-DHELIO_USE_SANITIZER=ON",
-          "-DWITH_AWS=OFF",
           "-DWITH_GCP=OFF",
           "-DWITH_GPERF=OFF"
         ]

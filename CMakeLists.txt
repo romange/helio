@@ -17,11 +17,24 @@ else()
     set(HELIO_IS_TOP_LEVEL OFF)
 endif()
 
+if(HELIO_IS_TOP_LEVEL)
+  find_program(HELIO_CCACHE_EXECUTABLE ccache)
+  if(HELIO_CCACHE_EXECUTABLE)
+    foreach(_lang C CXX)
+      if(NOT DEFINED CMAKE_${_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_lang}_COMPILER_LAUNCHER "${HELIO_CCACHE_EXECUTABLE}")
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # Helio Feature options
 option(HELIO_USE_SANITIZER  "Use ASan and USan sanitizers" OFF)
 option(HELIO_INSTRUMENT_STACK "Enable stack usage instrumentation" OFF)
 option(BUILD_DOCS           "Generate documentation" ON)
 option(BUILD_SHARED_LIBS    "Build shared libraries" OFF)
+option(HELIO_SHARED_DEPS "Reuse dependencies across Helio worktrees" OFF)
+option(HELIO_DEPS_BOOTSTRAP "Build only the shared dependencies" OFF)
 # During migration: Enable the next lines only if helio is top level and not a submodule
 option(HELIO_HARDENED_BUILD "Enable stack protection and fortify source" ${HELIO_IS_TOP_LEVEL})
 option(HELIO_PERFORMANCE_OPTIMIZATIONS "Enable performance optimizations" ${HELIO_IS_TOP_LEVEL})
@@ -55,8 +68,29 @@ message(STATUS "PROJECT_SOURCE_DIR ${PROJECT_SOURCE_DIR} CMAKE_SOURCE_DIR ${CMAK
 
 # Load and set internal compiler logic (Flags, Sanitizers, Architecture)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+if(HELIO_DEPS_BOOTSTRAP)
+  add_compile_definitions(${HELIO_BOOTSTRAP_COMPILE_DEFINITIONS})
+  add_compile_options(${HELIO_BOOTSTRAP_COMPILE_OPTIONS})
+  add_link_options(${HELIO_BOOTSTRAP_LINK_OPTIONS})
+else()
+  # Capture parent settings before internal adds Helio's own options.
+  foreach(_property COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS)
+    get_directory_property(_helio_inherited_${_property} ${_property})
+  endforeach()
+  set(_helio_inherited_properties_captured TRUE)
+endif()
 include(internal)    # Standards and flags first
+if(HELIO_DEPS_BOOTSTRAP AND HELIO_BOOTSTRAP_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD "${HELIO_BOOTSTRAP_CXX_STANDARD}")
+endif()
 include(third_party) # Dependencies second
+
+if(HELIO_DEPS_BOOTSTRAP)
+    if(HELIO_BOOTSTRAP_EXTRA_FILE)
+      include("${HELIO_BOOTSTRAP_EXTRA_FILE}")
+    endif()
+    return()
+endif()
 
 # --- [ Legacy Compatibility Wrapper ] ---
 # GTest defines a function named 'cxx_test', which hides our internal logic.
