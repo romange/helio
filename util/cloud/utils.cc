@@ -46,6 +46,13 @@ inline bool DoesServerPushback(h2::status st) {
          h2::to_status_class(st) == h2::status_class::server_error;
 }
 
+// S3 reports a client-side upload stall as HTTP 400 RequestTimeout, which is a transient error
+// that should be retried like a server pushback.
+bool IsTransientClientError(const h2::response<h2::string_body>& resp) {
+  return resp.result() == h2::status::bad_request &&
+         absl::StrContains(resp.body(), "<Code>RequestTimeout</Code>");
+}
+
 bool IsResponseOK(h2::status st) {
   // Partial content can appear because of the previous reconnect.
   // For multipart uploads kResumeIncomplete can be returned.
@@ -217,6 +224,12 @@ error_code RobustSender::Send(unsigned num_iterations, detail::HttpRequestBase* 
       continue;
     }
 
+    // A connection from a previous attempt that must not be reused (e.g. the server replied with
+    // "Connection: close") is shut down, so that the pool does not hand it out again.
+    if (result->client_handle && !result->reuse_connection) {
+      result->client_handle->Shutdown();
+    }
+    result->reuse_connection = true;
     result->client_handle = std::move(res.value());
     auto* client_handle = result->client_handle.get();
     VLOG(1) << "HttpReq " << client_handle->host() << ": " << req->GetHeaders() << ", ["
@@ -230,7 +243,10 @@ error_code RobustSender::Send(unsigned num_iterations, detail::HttpRequestBase* 
       ec = send_err;
       continue;
     }
-    RETURN_ERROR(send_err);
+    if (send_err) {
+      result->reuse_connection = false;  // The request may have been sent partially.
+      return send_err;
+    }
     result->eb_parser.reset(new h2::response_parser<h2::empty_body>());
 
     // no limit. Prevent from this parser to throw an error due to large body.
@@ -247,7 +263,10 @@ error_code RobustSender::Send(unsigned num_iterations, detail::HttpRequestBase* 
     if (header_err == h2::error::body_limit) {
       header_err.clear();
     }
-    RETURN_ERROR(header_err);
+    if (header_err) {
+      result->reuse_connection = false;  // Unread response bytes may remain on the connection.
+      return header_err;
+    }
     {
       const auto& msg = result->eb_parser->get();
       VLOG(1) << "RespHeader" << i << ": " << msg;
@@ -263,10 +282,13 @@ error_code RobustSender::Send(unsigned num_iterations, detail::HttpRequestBase* 
 
     // We have some kind of error, possibly with body that needs to be drained.
     h2::response_parser<h2::string_body> drainer(std::move(*result->eb_parser));
-    RETURN_ERROR(client_handle->Recv(&drainer));
+    if (auto drain_err = client_handle->Recv(&drainer); drain_err) {
+      result->reuse_connection = false;  // Unread response bytes may remain on the connection.
+      return drain_err;
+    }
     const auto& msg = drainer.get();
 
-    if (DoesServerPushback(msg.result())) {
+    if (DoesServerPushback(msg.result()) || IsTransientClientError(msg)) {
       LOG(INFO) << "Retrying(" << client_handle->native_handle() << ") with " << msg;
 
       ec = make_error_code(errc::resource_unavailable_try_again);
@@ -295,8 +317,10 @@ error_code RobustSender::Send(unsigned num_iterations, detail::HttpRequestBase* 
       return make_error_code(errc::connection_refused);
     }
 
-    ec = make_error_code(errc::bad_message);
-    LOG(DFATAL) << "Unexpected response " << msg << "\n" << msg.body() << "\n";
+    // Any other response (e.g. 400 Bad Request with a malformed authorization header,
+    // invalid request parameters or KMS errors) is not retriable: report it to the caller.
+    LOG(ERROR) << "Unexpected response " << msg << "\n" << msg.body() << "\n";
+    return make_error_code(errc::bad_message);
   }
 
   return ec;
