@@ -509,6 +509,7 @@ endif()
 
 add_library(TRDP::expected INTERFACE IMPORTED)
 add_dependencies(TRDP::expected expected_project)
-set_target_properties(TRDP::expected PROPERTIES
-                      INTERFACE_INCLUDE_DIRECTORIES "${EXPECTED_INCLUDE_DIR}")
+set_target_properties(
+  TRDP::expected PROPERTIES
+  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/expected;${EXPECTED_INCLUDE_DIR}")
 target_compile_definitions(TRDP::expected INTERFACE nsel_CONFIG_NO_NODISCARD=OFF)
