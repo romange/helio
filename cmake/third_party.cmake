@@ -170,6 +170,16 @@ function(add_third_party name)
     ${parsed_UNPARSED_ARGUMENTS}
   )
 
+  if (parsed_URL)
+    # A custom DOWNLOAD_COMMAND, unlike ExternalProject's built-in URL download, does not make the
+    # download step depend on the URL: with the Makefile generator a version bump would keep the
+    # old sources. Track the URL in a stamp file that is rewritten only when the URL changes.
+    set(_url_stamp "${THIRD_PARTY_DIR}/${name}-url.txt")
+    file(WRITE "${_url_stamp}.tmp" "${parsed_URL}\n${parsed_URL_HASH}\n")
+    configure_file("${_url_stamp}.tmp" "${_url_stamp}" COPYONLY)
+    ExternalProject_Add_StepDependencies(${name}_project download "${_url_stamp}")
+  endif()
+
   string(TOUPPER ${name} uname)
   file(MAKE_DIRECTORY ${INSTALL_ROOT}/include)
 
@@ -406,11 +416,14 @@ endif()
 
 add_third_party(
   xxhash
-  URL https://github.com/Cyan4973/xxHash/archive/v0.8.3.tar.gz
+  URL https://github.com/Cyan4973/xxHash/archive/v0.8.4.tar.gz
 
   # A bug in xxhash 0.8.1 that searches for a file that doesn't exist
   PATCH_COMMAND touch <SOURCE_DIR>/xxhsum.1
-  SOURCE_SUBDIR cmake_unofficial
+  SOURCE_SUBDIR "build/cmake"
+  # xxhash 0.8.4 moved its CMake project from cmake_unofficial/ to build/cmake/. Use a fresh
+  # build dir so that existing build trees do not reuse a CMake cache bound to the old path.
+  BINARY_DIR "${THIRD_PARTY_DIR}/src/xxhash_project-build-cmake"
   CMAKE_PASS_FLAGS "-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF"
 )
 
@@ -426,7 +439,7 @@ add_third_party(
 
 add_third_party(
   pugixml
-  URL https://github.com/zeux/pugixml/archive/refs/tags/v1.15.tar.gz
+  URL https://github.com/zeux/pugixml/archive/refs/tags/v1.16.tar.gz
 )
 
 if (WITH_AWS)

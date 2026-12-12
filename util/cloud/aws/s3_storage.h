@@ -85,6 +85,11 @@ struct WriteFileOptions {
   uint64_t max_pacing_rate = 0;
 };
 
+// Validates the body of a CompleteMultipartUpload response. S3 may reply with 200 OK and
+// report a late failure in an embedded <Error> document, so the status line alone does not
+// mean the upload was committed. Exposed for testing.
+ABSL_MUST_USE_RESULT std::error_code ValidateCompleteMultipartUpload(std::string_view xml);
+
 io::Result<io::ReadonlyFile*> OpenReadFile(const std::string& bucket, const std::string& key,
                                            const ReadFileOptions& opts);
 

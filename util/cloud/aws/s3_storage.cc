@@ -5,6 +5,7 @@
 
 #include <absl/functional/function_ref.h>
 #include <absl/strings/ascii.h>
+#include <absl/strings/escaping.h>
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
@@ -442,7 +443,7 @@ error_code WriteFile::Close() {
   h2::response_parser<h2::string_body> resp(std::move(*send_res.eb_parser));
   RETURN_ERROR(send_res.client_handle->Recv(&resp));
   VLOG(1) << "aws: CompleteMultipartUpload: " << resp.get().body();
-  return {};
+  return ValidateCompleteMultipartUpload(resp.get().body());
 }
 
 error_code WriteFile::Abort() {
@@ -465,6 +466,54 @@ error_code WriteFile::Abort() {
 }
 
 }  // namespace
+
+error_code ValidateCompleteMultipartUpload(string_view xml) {
+  // The response body comes from the network: log only bounded, escaped excerpts of it.
+  auto excerpt = [](string_view text) { return absl::CEscape(text.substr(0, 256)); };
+
+  // pugixml stops at a NUL byte and would silently ignore whatever follows it.
+  if (xml.find('\0') != string_view::npos) {
+    LOG(ERROR) << "aws: CompleteMultipartUpload: NUL byte in response";
+    return make_error_code(errc::bad_message);
+  }
+
+  // parse_fragment keeps non-whitespace text outside of the root element as nodes, instead of
+  // discarding it, so that trailing garbage can be rejected below.
+  pugi::xml_document doc;
+  pugi::xml_parse_result res =
+      doc.load_buffer(xml.data(), xml.size(), pugi::parse_default | pugi::parse_fragment);
+  if (!res) {
+    LOG(ERROR) << "aws: CompleteMultipartUpload: failed to parse XML: " << res.description();
+    return make_error_code(errc::bad_message);
+  }
+
+  // A valid reply holds exactly one top-level element and nothing else besides whitespace.
+  pugi::xml_node root;
+  for (pugi::xml_node node = doc.first_child(); node; node = node.next_sibling()) {
+    if (node.type() != pugi::node_element || root) {
+      LOG(ERROR) << "aws: CompleteMultipartUpload: unexpected content outside of the root element";
+      return make_error_code(errc::bad_message);
+    }
+    root = node;
+  }
+  if (!root) {
+    LOG(ERROR) << "aws: CompleteMultipartUpload: empty response";
+    return make_error_code(errc::bad_message);
+  }
+
+  string_view root_name = root.name();
+  if (root_name == "Error") {
+    LOG(ERROR) << "aws: CompleteMultipartUpload failed: " << excerpt(root.child_value("Code"))
+               << ": " << excerpt(root.child_value("Message"));
+    return make_error_code(errc::io_error);
+  }
+
+  if (root_name != "CompleteMultipartUploadResult") {
+    LOG(ERROR) << "aws: CompleteMultipartUpload: unexpected root element " << excerpt(root_name);
+    return make_error_code(errc::bad_message);
+  }
+  return {};
+}
 
 S3Storage::S3Storage(AwsCredsProvider* creds, SSL_CTX* ssl_cntx, fb2::ProactorBase* pb)
     : creds_(creds), ssl_cntx_(ssl_cntx), pb_(pb) {
