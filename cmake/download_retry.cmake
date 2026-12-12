@@ -42,7 +42,7 @@
 #     leading directory (mirroring ExternalProject's own extraction) so callers
 #     that override DOWNLOAD_COMMAND still get a ready-to-build source tree.
 #
-# Examples: 
+# Examples:
 #  1) From another Cmake file:
 #  wire it into an ExternalProject_Add as a custom DOWNLOAD_COMMAND
 # (this is the intended usage; ${HELIO_CMAKE_DIR} points at this script's dir):
@@ -187,13 +187,27 @@ while(EXISTS "${_tmp_dir}")
 endwhile()
 file(MAKE_DIRECTORY "${_tmp_dir}")
 
+# Extracted files get the current time instead of the archive's timestamps. After a version
+# bump the dependency is rebuilt in its existing build dir, whose objects are newer than the
+# archive's timestamps, so an incremental build would otherwise keep the old objects.
+set(_touch_arg "")
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+  set(_touch_arg --touch)
+endif()
+
 message(STATUS "${MODULE_NAME}: extracting ${_dest_abs} -> ${_extract_abs}")
-execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${_dest_abs}"
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${_dest_abs}" ${_touch_arg}
                 WORKING_DIRECTORY "${_tmp_dir}"
                 RESULT_VARIABLE _extract_rv)
 if(NOT _extract_rv EQUAL 0)
   file(REMOVE_RECURSE "${_tmp_dir}")
   message(FATAL_ERROR "${MODULE_NAME}: extraction of ${_dest_abs} failed")
+endif()
+if(NOT _touch_arg)
+  file(GLOB_RECURSE _extracted_files LIST_DIRECTORIES false "${_tmp_dir}/*")
+  if(_extracted_files)
+    file(TOUCH_NOCREATE ${_extracted_files})
+  endif()
 endif()
 
 # If the archive contains exactly one top-level directory, strip it so the

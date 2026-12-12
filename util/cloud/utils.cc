@@ -46,9 +46,12 @@ inline bool DoesServerPushback(h2::status st) {
          h2::to_status_class(st) == h2::status_class::server_error;
 }
 
-// S3 reports a client-side upload stall as HTTP 400 RequestTimeout, which is a transient error
-// that should be retried like a server pushback.
+// Client-side timeouts are transient and should be retried like a server pushback: HTTP 408
+// (e.g. returned by GCS), and HTTP 400 RequestTimeout, which S3 returns for an upload stall.
 bool IsTransientClientError(const h2::response<h2::string_body>& resp) {
+  if (resp.result() == h2::status::request_timeout) {
+    return true;
+  }
   return resp.result() == h2::status::bad_request &&
          absl::StrContains(resp.body(), "<Code>RequestTimeout</Code>");
 }
