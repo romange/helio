@@ -29,6 +29,14 @@ target_link_libraries(gtest_main_ext gmock base benchmark TRDP::gperf)
 add_subdirectory(pmr)
 
 helio_cxx_test(expected_test base LABELS CI)
+
+# expected_test runs at the build's C++ standard. Also compile it at C++23, so that every build
+# checks the C++23 backend selection in cmake/expected/nonstd/expected.tweak.hpp.
+if(CMAKE_CXX_STANDARD LESS 23 AND "cxx_std_23" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+  add_library(expected_test_cxx23 OBJECT expected_test.cc)
+  set_target_properties(expected_test_cxx23 PROPERTIES CXX_STANDARD 23)
+  target_link_libraries(expected_test_cxx23 PRIVATE gtest_main_ext)
+endif()
 helio_cxx_test(mpmc_bounded_queue_test base LABELS CI)
 helio_cxx_test(mpsc_intrusive_queue_test base LABELS CI)
 helio_cxx_test(abseil_test base absl::str_format LABELS CI)

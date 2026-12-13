@@ -28,7 +28,14 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 set(CXX_STD_VERSION "c++17")
-set(CMAKE_CXX_STANDARD 17)
+# Build with the parent project's C++ standard when it sets one, so helio's libraries and their
+# consumers agree on types whose definition depends on it, such as io::Result (nonstd::expected
+# aliases std::expected on C++23). C++17 is the minimum and the default.
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+elseif(CMAKE_CXX_STANDARD LESS 17 OR CMAKE_CXX_STANDARD EQUAL 98)
+  message(FATAL_ERROR "Helio requires C++17 or later, CMAKE_CXX_STANDARD is ${CMAKE_CXX_STANDARD}")
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(HELIO_MIMALLOC_OPTS "" CACHE STRING "additional mimalloc compile options")
