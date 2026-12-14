@@ -256,6 +256,33 @@ TEST_P(FiberSocketTest, Basic) {
   });
 }
 
+TEST_P(FiberSocketTest, ReuseAfterRefusedConnect) {
+  proactor_->Await([&] {
+    // Keep the port bound but not listening so no other process can accept the first dial.
+    unique_ptr<FiberSocketBase> reserved(proactor_->CreateSocket());
+    absl::Cleanup close_reserved = [&] { std::ignore = reserved->Close(); };
+    FiberSocketBase::endpoint_type ep{listen_ep_.address(), 0};
+    ASSERT_FALSE(reserved->Create(ep.protocol().family()));
+    ASSERT_FALSE(reserved->Bind(ep.data(), ep.size()));
+
+    unique_ptr<FiberSocketBase> sock(proactor_->CreateSocket());
+    absl::Cleanup close_sock = [&] { std::ignore = sock->Close(); };
+    const auto ec = sock->Connect(reserved->LocalEndpoint());
+    ASSERT_TRUE(ec);
+    if (GetProactorType() == "uring") {
+      EXPECT_EQ(ec, errc::connection_refused);
+    }
+    EXPECT_FALSE(sock->IsOpen());
+    ASSERT_EQ(sock->native_handle(), -1);
+
+    // Retry on the same object without an intervening Close().
+    ASSERT_FALSE(sock->Connect(listen_ep_));
+    accept_fb_.Join();
+    EXPECT_FALSE(accept_ec_);
+    EXPECT_TRUE(sock->IsOpen());
+  });
+}
+
 TEST_P(FiberSocketTest, Bug363) {
   proactor_->Await([&] {
     ThisFiber::SetName("ConnectFb");
@@ -309,6 +336,7 @@ TEST_P(FiberSocketTest, Timeout) {
   tm_sock->set_timeout(5);
 
   error_code tm_ec = proactor_->Await([&] { return tm_sock->Connect(listen_ep_); });
+  EXPECT_FALSE(tm_sock->IsOpen());
 
   // sock[0] was accepted and then its peer was deleted.
   // therefore, we read from sock[1] that was opportunistically accepted with the ack from peer.

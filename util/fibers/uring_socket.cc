@@ -215,6 +215,9 @@ error_code UringSocket::Connect(const endpoint_type& ep, std::function<void(int)
 
   if (io_res < 0) {  // In that case connect returns -errno.
     ec = error_code(-io_res, system_category());
+    if (auto close_ec = Close()) {
+      LOG(WARNING) << "Error closing socket after failed connect: " << close_ec.message();
+    }
   }
   return ec;
 }
