@@ -33,31 +33,32 @@ Result<size_t> ZStdSource::ReadSome(const iovec* v, uint32_t len) {
   DCHECK_GT(len, 0u);
 
   // TODO: fill entire iovec.
+  if (v->iov_len == 0) {
+    return 0;
+  }
   ZSTD_outBuffer output = {v->iov_base, v->iov_len, 0};
 
   do {
-    if (offs_ >= buf_len_) {
-      auto res = sub_stream_->Read(MutableBytes(buf_.get(), kReadSize));
-      if (!res)
+    if (offs_ == buf_len_ && !may_have_output_) {
+      auto res = sub_stream_->ReadSome(MutableBytes(buf_.get(), kReadSize));
+      if (!res || *res == 0) {
         return res;
-      if (*res == 0)  // EOF
-        break;
+      }
       offs_ = 0;
       buf_len_ = *res;
     }
 
     ZSTD_inBuffer input{buf_.get() + offs_, buf_len_ - offs_, 0};
 
-    size_t to_read = ZSTD_decompressStream(DC_HANDLE, &output, &input);
-    if (ZSTD_isError(to_read)) {
+    const size_t remaining = ZSTD_decompressStream(DC_HANDLE, &output, &input);
+    if (ZSTD_isError(remaining)) {
       return nonstd::make_unexpected(make_error_code(errc::illegal_byte_sequence));
     }
 
     offs_ += input.pos;
-    if (input.pos < input.size) {
-      CHECK_EQ(output.pos, output.size);  // Invariant check.
-    }
-  } while (output.pos < output.size);
+    // A full destination can leave decoded bytes inside an unfinished frame.
+    may_have_output_ = remaining != 0 && output.pos == output.size;
+  } while (output.pos == 0);
 
   return output.pos;
 }

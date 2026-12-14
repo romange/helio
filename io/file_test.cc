@@ -6,11 +6,13 @@
 
 #include <absl/strings/numbers.h>
 #include <gmock/gmock.h>
+#include <zstd.h>
 
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "io/file_util.h"
 #include "io/line_reader.h"
+#include "io/zstd_sinksource.h"
 
 namespace io {
 
@@ -79,6 +81,31 @@ TEST_F(FileTest, LineReader) {
     ASSERT_TRUE(absl::SimpleHexAtoi(line, &val)) << lr.line_num();
   }
   EXPECT_EQ(48, lr.line_num());
+}
+
+TEST_F(FileTest, ZstdLineReaderAcrossShortReads) {
+  unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> compressor(ZSTD_createCCtx(), &ZSTD_freeCCtx);
+  ASSERT_TRUE(compressor);
+  char compressed[256];
+  ZSTD_outBuffer output{compressed, sizeof(compressed), 0};
+  ZSTD_inBuffer first{"hello\r", 6, 0};
+  ASSERT_EQ(ZSTD_compressStream2(compressor.get(), &output, &first, ZSTD_e_flush), 0u);
+  const size_t split = output.pos;
+  ZSTD_inBuffer last{"\nlast", 5, 0};
+  ASSERT_EQ(ZSTD_compressStream2(compressor.get(), &output, &last, ZSTD_e_end), 0u);
+
+  string_view frame(compressed, output.pos);
+  BytesSource tail(frame.substr(split));
+  ZStdSource source(new PrefixSource(Buffer(frame.substr(0, split)), &tail));
+  LineReader reader(&source, DO_NOT_TAKE_OWNERSHIP);
+
+  string_view line;
+  ASSERT_TRUE(reader.Next(&line));
+  EXPECT_EQ(line, "hello");
+  ASSERT_TRUE(reader.Next(&line));
+  EXPECT_EQ(line, "last");
+  EXPECT_FALSE(reader.Next(&line));
+  EXPECT_FALSE(reader.status());
 }
 
 TEST_F(FileTest, Direct) {

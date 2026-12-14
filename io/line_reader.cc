@@ -46,7 +46,6 @@ LineReader::~LineReader() {
 bool LineReader::Next(std::string_view* result, std::string* scratch) {
   bool touched_scratch = false;
 
-  const char* const eof_page = buf_.get() + page_size_ - 1;
   while (true) {
     // Common case: search of EOL.
 #ifdef HAS_RAWMEMCHR
@@ -57,20 +56,23 @@ bool LineReader::Next(std::string_view* result, std::string* scratch) {
     if (ptr < end_) {  // Found EOL.
       ++line_num_;
 
-      unsigned delta = 1;
+      char* line_end = ptr;
       if (ptr > next_ && ptr[-1] == '\r') {
-        --ptr;
-        delta = 2;
+        --line_end;
       }
-      *ptr = '\0';
+      *line_end = '\0';
 
       if (touched_scratch) {
-        scratch->append(next_, ptr);
+        // The CR and LF can arrive in different reads.
+        if (ptr == next_ && scratch->back() == '\r') {
+          scratch->pop_back();
+        }
+        scratch->append(next_, line_end);
         *result = *scratch;
       } else {
-        *result = std::string_view(next_, ptr - next_);
+        *result = std::string_view(next_, line_end - next_);
       }
-      next_ = ptr + delta;
+      next_ = ptr + 1;
 
       return true;
     }
@@ -100,11 +102,6 @@ bool LineReader::Next(std::string_view* result, std::string* scratch) {
         scratch->append(next_, end_);
       }
       next_ = end_;
-      if (end_ != eof_page) {
-        // It's EOF since we've read least than page size.
-        line_num_ |= kEofMask;
-        break;
-      }
     }
 
     MutableBytes range{reinterpret_cast<uint8_t*>(buf_.get()),
