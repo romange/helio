@@ -115,6 +115,8 @@ TEST_F(FiberTest, DnsResolveImmediateCompletion) {
   }();
   (void)initialized;
 
+  EXPECT_EQ(DnsResolve("192.0.2.1").value(), boost::asio::ip::make_address("192.0.2.1"));
+  EXPECT_EQ(DnsResolve("2001:db8::1234").value(), boost::asio::ip::make_address("2001:db8::1234"));
   char dest_ip[INET6_ADDRSTRLEN] = {};
   EXPECT_FALSE(DnsResolve("127.0.0.1", dest_ip));
   EXPECT_STREQ("127.0.0.1", dest_ip);
@@ -1663,6 +1665,23 @@ TEST_F(FiberTest, ScopeGuardCallerCheck) {
 #endif
   }
   potentially_blocking_operation();
+}
+
+TEST_P(ProactorTest, DnsResolveAddress) {
+  proactor()->Await([&] {
+    const char* host = UseIPv6() ? "2001:db8::1234" : "192.0.2.1";
+    auto address = DnsResolve(host, 100, proactor());
+    ASSERT_TRUE(address) << address.error();
+    EXPECT_EQ(*address, boost::asio::ip::make_address(host));
+
+    char text[INET6_ADDRSTRLEN];
+    ASSERT_FALSE(DnsResolve(host, 100, text, proactor()));
+    EXPECT_STREQ(text, host);
+
+    auto invalid = DnsResolve("test.onion", 100, proactor());
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), errc::address_not_available);
+  });
 }
 
 TEST_P(ProactorTest, AsyncCall) {

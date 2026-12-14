@@ -27,8 +27,6 @@ namespace http {
 using namespace std;
 
 namespace h2 = boost::beast::http;
-namespace ip = boost::asio::ip;
-using boost_error = boost::system::error_code;
 using util::tls::TlsSocket;
 
 namespace {
@@ -70,22 +68,16 @@ std::error_code Client::Reconnect() {
     socket_.reset();
   }
 
-  char ip[INET6_ADDRSTRLEN];
-  error_code ec = fb2::DnsResolve(host_, 2000, ip, proactor_);
-  if (ec) {
-    return ec;
+  auto address = fb2::DnsResolve(host_, 2000, proactor_);
+  if (!address) {
+    return address.error();
   }
-
-  boost_error berr;
-  auto address = ip::make_address(ip, berr);
-  if (berr)
-    return berr;
 
   FiberSocketBase* sock = proactor_->CreateSocket();
   sock->set_timeout(op_timeout_ms_);
 
   socket_.reset(sock);
-  FiberSocketBase::endpoint_type ep{address, port_};
+  FiberSocketBase::endpoint_type ep{*address, port_};
   auto on_connect = [this](int fd) {
     if (on_connect_cb_) {
       on_connect_cb_(fd);
@@ -102,7 +94,7 @@ auto Client::Send(Verb verb, string_view url, string_view body, Response* respon
   req.body().assign(body.begin(), body.end());
   req.prepare_payload();
 
-  boost_error ec;
+  boost::system::error_code ec;
 
   AsioStreamAdapter<> adapter(*socket_);
 
