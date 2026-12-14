@@ -42,6 +42,8 @@ class FiberSocketBase : public io::Sink,
 
   ABSL_MUST_USE_RESULT virtual AcceptResult Accept() = 0;
 
+  // For plain TCP sockets, an error leaves the socket closed. The caller can retry Connect()
+  // on the same object without calling Close() first.
   ABSL_MUST_USE_RESULT virtual error_code Connect(const endpoint_type& ep,
                                                   std::function<void(int)> on_pre_connect = {}) = 0;
 
