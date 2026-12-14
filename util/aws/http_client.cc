@@ -78,10 +78,10 @@ std::shared_ptr<Aws::Http::HttpResponse> HttpClient::MakeRequest(
   auto uri = request->GetUri();
   std::string full_path = uri.GetURLEncodedPath();
   std::string query = uri.GetQueryString();
-  CHECK(query.empty() || query[0] == '?'); // should be prefixed with '?' and url encoded.
+  CHECK(query.empty() || query[0] == '?');  // should be prefixed with '?' and url encoded.
   full_path += query;
-  h2::request<h2::string_body> boost_req{BoostMethod(request->GetMethod()),
-                                         full_path, kHttpVersion1_1};
+  h2::request<h2::string_body> boost_req{BoostMethod(request->GetMethod()), full_path,
+                                         kHttpVersion1_1};
   for (const auto& h : request->GetHeaders()) {
     boost_req.set(h.first, h.second);
   }
@@ -264,21 +264,14 @@ io::Result<boost::asio::ip::address> HttpClient::Resolve(const std::string& host
                                                          ProactorBase* proactor) const {
   VLOG(1) << "aws: http client: resolving host; host=" << host;
 
-  char ip[INET6_ADDRSTRLEN];
-  std::error_code ec = fb2::DnsResolve(host, client_conf_.connectTimeoutMs, ip, proactor);
-  if (ec) {
-    LOG(WARNING) << "aws: http client: failed to resolve host; host=" << host << "; error=" << ec;
-    return nonstd::make_unexpected(ec);
+  auto address = fb2::DnsResolve(host, client_conf_.connectTimeoutMs, proactor);
+  if (!address) {
+    LOG(WARNING) << "aws: http client: failed to resolve host; host=" << host
+                 << "; error=" << address.error();
+    return address;
   }
 
-  boost::system::error_code bec;
-  boost::asio::ip::address address = boost::asio::ip::make_address(ip, bec);
-  if (bec) {
-    LOG(ERROR) << "aws: http client: resolved invalid address; error=" << ec;
-    return nonstd::make_unexpected(ec);
-  }
-
-  VLOG(1) << "aws: http client: resolved host; host=" << host << "; ip=" << address;
+  VLOG(1) << "aws: http client: resolved host; host=" << host << "; ip=" << *address;
 
   return address;
 }

@@ -2,11 +2,14 @@
 // See LICENSE for licensing terms.
 //
 
+#include "util/fibers/dns_resolve.h"
+
 #include <absl/cleanup/cleanup.h>
 #include <ares.h>
 #include <netdb.h>
 #include <sys/socket.h>
 
+#include <cstring>
 #include <optional>
 #include <vector>
 
@@ -24,13 +27,13 @@ namespace util {
 namespace fb2 {
 
 using namespace std;
+namespace ip = boost::asio::ip;
 
 namespace {
 
 struct DnsResolveCallbackArgs {
-  char* dest_ip = nullptr;
+  io::Result<ip::address> result;
   optional<Done> completion;
-  std::error_code ec;
   bool done = false;
 };
 
@@ -122,36 +125,38 @@ void DnsResolveCallback(void* ares_arg, int status, int timeouts, struct ares_ad
   absl::Cleanup free_result = [res] { ares_freeaddrinfo(res); };
   VLOG(1) << "DnsResolveCallback: " << status << " " << timeouts << " " << (res ? res->name : "");
 
-  if (status != ARES_SUCCESS || res->nodes == nullptr) {
-    cb_args->ec = make_error_code(errc::address_not_available);
+  if (status != ARES_SUCCESS || !res || !res->nodes) {
+    cb_args->result = nonstd::make_unexpected(make_error_code(errc::address_not_available));
   } else {
     auto* node = res->nodes;
 
-    // If IpV4 is available, prefer it
+    // Preserve the existing preference for IPv4.
     if (node->ai_family == AF_INET6 && node->ai_next != nullptr &&
         node->ai_next->ai_family == AF_INET)
       node = node->ai_next;
 
     switch (node->ai_family) {
       case AF_INET: {
-        auto* addr_in = reinterpret_cast<sockaddr_in*>(node->ai_addr);
-        ares_inet_ntop(AF_INET, &addr_in->sin_addr, cb_args->dest_ip, INET6_ADDRSTRLEN);
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(node->ai_addr);
+        cb_args->result = ip::address_v4(ntohl(addr->sin_addr.s_addr));
         break;
       }
       case AF_INET6: {
-        auto* addr_in6 = reinterpret_cast<sockaddr_in6*>(node->ai_addr);
-        ares_inet_ntop(AF_INET6, &addr_in6->sin6_addr, cb_args->dest_ip, INET6_ADDRSTRLEN);
+        const auto* addr = reinterpret_cast<const sockaddr_in6*>(node->ai_addr);
+        ip::address_v6::bytes_type bytes;
+        std::memcpy(bytes.data(), &addr->sin6_addr, bytes.size());
+        cb_args->result = ip::address_v6(bytes, addr->sin6_scope_id);
         break;
       }
       default:
-        cb_args->ec = make_error_code(errc::invalid_argument);
+        cb_args->result = nonstd::make_unexpected(make_error_code(errc::invalid_argument));
     }
   }
 
   cb_args->done = true;
   if (cb_args->completion) {
     // The waiter can return as soon as Notify() publishes completion. Keep the completion
-    // alive locally and never access cb_args or dest_ip after notifying.
+    // alive locally and never access cb_args after notifying.
     Done completion = *cb_args->completion;
     completion.Notify();
   }
@@ -201,6 +206,17 @@ void ProcessChannel(ares_channel channel, AresChannelState* state, DnsResolveCal
   }
 }
 
+error_code FormatAddress(const io::Result<ip::address>& address, char dest_ip[]) {
+  if (!address) {
+    return address.error();
+  }
+  const char* result =
+      address->is_v4()
+          ? ares_inet_ntop(AF_INET, address->to_v4().to_bytes().data(), dest_ip, INET6_ADDRSTRLEN)
+          : ares_inet_ntop(AF_INET6, address->to_v6().to_bytes().data(), dest_ip, INET6_ADDRSTRLEN);
+  return result ? error_code{} : make_error_code(errc::invalid_argument);
+}
+
 ares_channel* g_channel = nullptr;
 
 }  // namespace
@@ -218,24 +234,21 @@ void InitDnsResolver(uint32_t timeout_ms) {
   CHECK_EQ(ares_init_options(g_channel, &options, kOptions), ARES_SUCCESS);
 }
 
-// TODO: Replace DnsResolve with much simpler DnsResolve2.
-error_code DnsResolve(const string& host, char dest_ip[]) {
-  CHECK(g_channel) << "Must call InitDnsResolver before DnsResolve2";
+io::Result<ip::address> DnsResolve(const string& host) {
+  CHECK(g_channel) << "Must call InitDnsResolver before DnsResolve";
   ares_channel* channel = g_channel;
 
   ares_addrinfo_hints hints{ARES_AI_CANONNAME, AF_UNSPEC, 0, 0};
 
   DnsResolveCallbackArgs cb_args;
-  cb_args.dest_ip = dest_ip;
   cb_args.completion.emplace();
   ares_getaddrinfo(*channel, host.c_str(), NULL, &hints, DnsResolveCallback, &cb_args);
   cb_args.completion->Wait();
 
-  return cb_args.ec;
+  return cb_args.result;
 }
 
-error_code DnsResolve(const string& host, uint32_t wait_ms, char dest_ip[],
-                      ProactorBase* proactor) {
+io::Result<ip::address> DnsResolve(const string& host, uint32_t wait_ms, ProactorBase* proactor) {
   DCHECK(ProactorBase::me() == proactor) << "must call from the proactor thread";
   VLOG(1) << "DnsResolveStart " << host;
 
@@ -257,7 +270,6 @@ error_code DnsResolve(const string& host, uint32_t wait_ms, char dest_ip[],
   CHECK_EQ(ares_init_options(&channel, &options, kOptions), ARES_SUCCESS);
 
   DnsResolveCallbackArgs cb_args;
-  cb_args.dest_ip = dest_ip;
 
   // Same hints as for  hostentares_gethostbyname
   ares_addrinfo_hints hints{ARES_AI_CANONNAME, AF_UNSPEC, 0, 0};
@@ -266,7 +278,16 @@ error_code DnsResolve(const string& host, uint32_t wait_ms, char dest_ip[],
   ProcessChannel(channel, &state, &cb_args);
   ares_destroy(channel);
 
-  return cb_args.ec;
+  return cb_args.result;
+}
+
+error_code DnsResolve(const string& host, char dest_ip[]) {
+  return FormatAddress(DnsResolve(host), dest_ip);
+}
+
+error_code DnsResolve(const string& host, uint32_t wait_ms, char dest_ip[],
+                      ProactorBase* proactor) {
+  return FormatAddress(DnsResolve(host, wait_ms, proactor), dest_ip);
 }
 
 }  // namespace fb2
