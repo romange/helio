@@ -1715,17 +1715,18 @@ TEST_P(ProactorTest, AsyncCall) {
 TEST_P(ProactorTest, DispatchLocalBrief) {
   constexpr unsigned kCount = ProactorBase::kTaskQueueLen * 2;
   std::atomic<unsigned> counter{0};
-  EventCount ec;
+  Done drained;
 
   proactor()->Await([&] {
     for (unsigned i = 0; i < kCount; ++i) {
       proactor()->DispatchLocalBrief(
           [&counter] { counter.fetch_add(1, std::memory_order_relaxed); });
     }
-    proactor()->DispatchLocalBrief([&ec] { ec.notify(); });
+    // Keep the completion alive while the proactor is still notifying the waiter.
+    proactor()->DispatchLocalBrief([drained]() mutable { drained.Notify(); });
   });
 
-  ec.await([&] { return counter.load() == kCount; });
+  drained.Wait();
   EXPECT_EQ(kCount, counter.load());
 }
 
