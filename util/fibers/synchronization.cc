@@ -4,6 +4,8 @@
 
 #include "util/fibers/synchronization.h"
 
+#include <absl/cleanup/cleanup.h>
+
 #include "base/logging.h"
 
 namespace util {
@@ -177,23 +179,33 @@ Barrier::Barrier(size_t initial) : initial_{initial}, current_{initial_} {
 }
 
 bool Barrier::Wait() {
+  bool last = false;
+  return ArriveAndWait([&] { last = true; }) && last;
+}
+
+bool Barrier::ArriveAndWait(absl::FunctionRef<void()> completion) {
   unique_lock lk{mtx_};
-  const size_t cycle = cycle_;
-  if (0 == --current_) {
+  if (current_ == 0) {
+    return false;
+  }
+
+  // On exception current_ stays zero and the cycle does not advance.
+  if (--current_ == 0) {
+    absl::Cleanup wake = [this] { cond_.notify_all(); };
+    completion();
     ++cycle_;
     current_ = initial_;
-    cond_.notify_all();
     return true;
   }
 
-  cond_.wait(
-      lk, [&] { return (cycle != cycle_) || (cycle_ == std::numeric_limits<std::size_t>::max()); });
-  return false;
+  const size_t cycle = cycle_;
+  cond_.wait(lk, [&] { return cycle != cycle_ || current_ == 0; });
+  return cycle != cycle_;
 }
 
 void Barrier::Cancel() {
   lock_guard lg{mtx_};
-  cycle_ = numeric_limits<size_t>::max();
+  current_ = 0;
   cond_.notify_all();
 }
 

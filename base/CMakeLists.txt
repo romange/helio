@@ -1,5 +1,6 @@
 add_library(base cpu_features.cc hash.cc histogram.cc init.cc logging.cc file_log_sink.cc
-    proc_util.cc pthread_utils.cc varz_node.cc cuckoo_map.cc io_buf.cc segment_pool.cc)
+    proc_util.cc pthread_utils.cc varz_node.cc cuckoo_map.cc io_buf.cc rate_limiter.cc
+    segment_pool.cc)
 
 if (LEGACY_GLOG)
   set(LOG_LIBS glog::glog)
@@ -48,4 +49,5 @@ helio_cxx_test(cxx_test base absl::flat_hash_map LABELS CI)
 helio_cxx_test(string_view_sso_test base LABELS CI)
 helio_cxx_test(ring_buffer_test base LABELS CI)
 helio_cxx_test(io_buf_test base LABELS CI)
+helio_cxx_test(rate_limiter_test base LABELS CI)
 helio_cxx_test(spinlock_test base LABELS CI)

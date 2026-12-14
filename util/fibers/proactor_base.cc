@@ -8,7 +8,10 @@
 #include <absl/base/internal/cycleclock.h>
 #include <signal.h>
 
+#include <cassert>
+
 #include "base/cycle_clock.h"
+#include "util/proactor_local.h"
 
 #if __linux__
 #include <sys/eventfd.h>
@@ -482,4 +485,15 @@ void ProactorDispatcher::Notify() {
 }
 
 }  // namespace fb2
+
+ABSL_ATTRIBUTE_NOINLINE size_t detail::ProactorLocalIndex() noexcept {
+  // As in ProactorBase::InMyThread(), keep the thread-local lookup fresh across fiber migration.
+  asm volatile("");
+  auto* me = fb2::ProactorBase::me();
+  assert(me != nullptr);
+  const int32_t index = me->GetPoolIndex();
+  assert(index >= 0);
+  return index;
+}
+
 }  // namespace util

@@ -39,6 +39,7 @@
 #include "util/fibers/simple_channel.h"
 #include "util/fibers/spinlock.h"
 #include "util/fibers/synchronization.h"
+#include "util/proactor_local.h"
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <sched.h>
@@ -1166,6 +1167,47 @@ TEST_F(FiberTest, LocalSharedMutex) {
   TestSharedMutexStress<LocalSharedMutex>(0);
 }
 
+TEST_F(FiberTest, BarrierCompletesBeforeReleasingWaiters) {
+  Barrier barrier(2);
+  Fiber first(Launch::dispatch, "first", [&] { EXPECT_FALSE(barrier.Wait()); });
+  EXPECT_TRUE(barrier.Wait());
+  first.Join();
+
+  bool completed = false;
+  Fiber peer(Launch::dispatch, "peer", [&] {
+    EXPECT_TRUE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+    EXPECT_TRUE(completed);
+  });
+  EXPECT_TRUE(barrier.ArriveAndWait([&] {
+    ThisFiber::Yield();
+    completed = true;
+  }));
+
+  // Cancellation cannot revoke success for a peer still waking up from this cycle.
+  barrier.Cancel();
+  peer.Join();
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
+TEST_F(FiberTest, BarrierCancelWakesWaitersAndRejectsLaterArrivals) {
+  Barrier barrier(2);
+  Fiber peer(Launch::dispatch, "peer",
+             [&] { EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); })); });
+  barrier.Cancel();
+  peer.Join();
+  EXPECT_FALSE(barrier.Wait());
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
+TEST_F(FiberTest, BarrierBreaksWhenCompletionThrows) {
+  Barrier barrier(2);
+  Fiber peer(Launch::dispatch, "peer",
+             [&] { EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); })); });
+  EXPECT_THROW(std::ignore = barrier.ArriveAndWait([] { throw 42; }), int);
+  peer.Join();
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
 TEST_F(FiberTest, Future) {
   Future<int> fut;
 
@@ -1443,6 +1485,37 @@ TEST_F(FiberTest, Notify) {
   LOG(INFO) << "fb1 joined";
   done = true;
   fb2.Join();
+}
+
+TEST_F(FiberTest, ProactorLocalFollowsMigration) {
+  unique_ptr<Pool> pool{Pool::Epoll(2)};
+  ProactorLocal<unsigned> counts(pool->size());
+  pool->Run();
+  auto* from = pool->at(0);
+  auto* to = pool->at(1);
+  from->Await([&] {
+    ++counts.Local();
+    from->Migrate(to);
+    counts.Local() += 3;
+    to->Migrate(from);
+    ++counts.Local();
+  });
+  pool->Stop();
+  EXPECT_EQ(counts[0], 2u);
+  EXPECT_EQ(counts[1], 3u);
+}
+
+TEST_F(FiberTest, ProactorLocalSeparatesPoolSlots) {
+  unique_ptr<Pool> pool{Pool::Epoll(2)};
+  pool->Run();
+  ProactorLocal<atomic<unsigned>> values(pool->size());
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) { values.Local().store(10 + i); });
+  const auto& view = values;
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) {
+    EXPECT_EQ(&view.Local(), &view[i]);
+    EXPECT_EQ(view.Local().load(), 10 + i);
+  });
+  pool->Stop();
 }
 
 TEST_F(FiberTest, ProactorPoolRunDoesNotRetainMainFiberRef) {
