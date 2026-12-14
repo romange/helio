@@ -1164,6 +1164,47 @@ TEST_F(FiberTest, LocalSharedMutex) {
   TestSharedMutexStress<LocalSharedMutex>(0);
 }
 
+TEST_F(FiberTest, BarrierCompletesBeforeReleasingWaiters) {
+  Barrier barrier(2);
+  Fiber first(Launch::dispatch, "first", [&] { EXPECT_FALSE(barrier.Wait()); });
+  EXPECT_TRUE(barrier.Wait());
+  first.Join();
+
+  bool completed = false;
+  Fiber peer(Launch::dispatch, "peer", [&] {
+    EXPECT_TRUE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+    EXPECT_TRUE(completed);
+  });
+  EXPECT_TRUE(barrier.ArriveAndWait([&] {
+    ThisFiber::Yield();
+    completed = true;
+  }));
+
+  // Cancellation cannot revoke success for a peer still waking up from this cycle.
+  barrier.Cancel();
+  peer.Join();
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
+TEST_F(FiberTest, BarrierCancelWakesWaitersAndRejectsLaterArrivals) {
+  Barrier barrier(2);
+  Fiber peer(Launch::dispatch, "peer",
+             [&] { EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); })); });
+  barrier.Cancel();
+  peer.Join();
+  EXPECT_FALSE(barrier.Wait());
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
+TEST_F(FiberTest, BarrierBreaksWhenCompletionThrows) {
+  Barrier barrier(2);
+  Fiber peer(Launch::dispatch, "peer",
+             [&] { EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); })); });
+  EXPECT_THROW(std::ignore = barrier.ArriveAndWait([] { throw 42; }), int);
+  peer.Join();
+  EXPECT_FALSE(barrier.ArriveAndWait([] { ADD_FAILURE(); }));
+}
+
 TEST_F(FiberTest, Future) {
   Future<int> fut;
 

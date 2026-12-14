@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <absl/functional/function_ref.h>
+
 #include <atomic>
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 #include <cassert>
@@ -430,6 +432,7 @@ class ABSL_LOCKABLE LocalSharedMutex {
   bool writer_ = false;
 };
 
+// A reusable barrier for a fixed number of fibers. Cancel permanently breaks the barrier.
 class Barrier {
  public:
   explicit Barrier(std::size_t initial);
@@ -437,12 +440,21 @@ class Barrier {
   Barrier(Barrier const&) = delete;
   Barrier& operator=(Barrier const&) = delete;
 
+  // Returns true only for the last arrival, false for other participants or on cancellation.
   bool Wait();
+
+  // The last arrival runs its completion before releasing the other fibers. Returns true to
+  // every participant of a completed cycle, false if cancelled. If completion throws, the last
+  // arrival propagates the exception and the other participants observe cancellation.
+  // Completion runs under the barrier mutex and must not reenter the barrier.
+  ABSL_MUST_USE_RESULT bool ArriveAndWait(absl::FunctionRef<void()> completion);
+
+  // Wakes current waiters and rejects future arrivals. Does not undo a completed cycle.
   void Cancel();
 
  private:
   std::size_t initial_;
-  std::size_t current_;
+  std::size_t current_;  // Zero after cancellation or a failed completion.
   std::size_t cycle_{0};
   Mutex mtx_;
   CondVar cond_;
