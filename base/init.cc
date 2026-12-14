@@ -4,23 +4,19 @@
 
 #include "base/init.h"
 
-#ifdef USE_ABSL_LOG
-#include <absl/log/initialize.h>
-#include <absl/log/log_sink_registry.h>
-
-#include "base/file_log_sink.h"
-#endif
-
 #include <absl/base/internal/cycleclock.h>
 #include <absl/base/internal/sysinfo.h>
 #include <absl/debugging/failure_signal_handler.h>
 #include <absl/debugging/symbolize.h>
 #include <absl/flags/parse.h>
+#include <absl/log/initialize.h>
+#include <absl/log/log_sink_registry.h>
 
 #include <atomic>
 #include <exception>
 
 #include "base/cycle_clock.h"
+#include "base/file_log_sink.h"
 #include "base/logging.h"
 
 // This overrides glibc's default assert handler in debug builds so
@@ -120,7 +116,6 @@ void CycleBucketAggregator::Add(uint64_t start, uint64_t now) {
   }
 }
 
-#ifdef USE_ABSL_LOG
 static FileLogSink file_log_sink;
 
 // We initialize and cache the candidate inside the object.
@@ -129,8 +124,6 @@ std::vector<std::string> GetLoggingDirectories() {
   return dir.empty() ? std::vector<std::string>{} : std::vector<std::string>{dir};
 }
 
-#endif
-
 }  // namespace base
 
 MainInitGuard::MainInitGuard(int* argc, char*** argv, uint32_t flags) {
@@ -138,20 +131,12 @@ MainInitGuard::MainInitGuard(int* argc, char*** argv, uint32_t flags) {
   if (main_init_guard_count.fetch_add(1))
     return;
 
-#ifdef USE_ABSL_LOG
   base::InitLoggingFlagsFromEnv();
-#endif
   absl::ParseCommandLine(*argc, *argv);
 
-#ifdef USE_ABSL_LOG
   absl::InitializeLog();
   base::file_log_sink.Init();
   absl::AddLogSink(&base::file_log_sink);
-#else
-  if (!google::IsGoogleLoggingInitialized()) {
-    google::InitGoogleLogging((*argv)[0]);
-  }
-#endif
   absl::InitializeSymbolizer((*argv)[0]);
   absl::FailureSignalHandlerOptions options;
   absl::InstallFailureSignalHandler(options);
@@ -189,10 +174,6 @@ MainInitGuard::~MainInitGuard() {
     return;
 
   __internal__::ModuleInitializer::RunFtors(false);
-#ifdef USE_ABSL_LOG
   absl::RemoveLogSink(&base::file_log_sink);
   base::file_log_sink.Flush();
-#else
-  google::ShutdownGoogleLogging();
-#endif
 }

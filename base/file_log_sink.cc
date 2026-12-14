@@ -4,8 +4,6 @@
 
 #include "base/file_log_sink.h"
 
-#ifdef USE_ABSL_LOG
-
 #include <absl/flags/flag.h>
 #include <absl/log/globals.h>
 #include <absl/log/log_entry.h>
@@ -110,11 +108,11 @@ ABSL_FLAG(int32_t, logbuflevel, 0,
 ABSL_FLAG(int32_t, logbufsecs, 30, "Buffer log messages for at most this many seconds.")
     .OnUpdate([] { g_logbufsecs.store(absl::GetFlag(FLAGS_logbufsecs)); });
 
-// Approximate maximum log file size (in MB), same semantics as glog's --max_log_size.
+// Approximate maximum log file size (in MB), retaining the --max_log_size semantics.
 ABSL_FLAG(uint32_t, max_log_size, 200,
           "Approximate maximum log file size (in MB). A value of 0 is treated as 1.");
 
-// Backward compatibility flags from glog.
+// Backward-compatible logging flags.
 ABSL_FLAG(bool, logtostderr, false, "log messages go to stderr instead of logfiles");
 ABSL_FLAG(bool, alsologtostderr, false, "also log messages to stderr in addition to logfiles");
 
@@ -202,7 +200,7 @@ void FileLogSink::Init() {
     absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
   }
 
-  // Check backward compatibility flags from glog.
+  // Honor backward-compatible logging flags.
   // logtostderr means no file logging (only stderr).
   if (absl::GetFlag(FLAGS_logtostderr)) {
     absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
@@ -268,5 +266,3 @@ void FileLogSink::Flush() {
 }
 
 }  // namespace base
-
-#endif  // USE_ABSL_LOG

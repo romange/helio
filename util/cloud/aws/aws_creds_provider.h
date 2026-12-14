@@ -50,7 +50,7 @@ std::vector<std::pair<std::string, std::string>> ContainerCredsHeaders(std::stri
 
 // Implements CredentialsProvider for AWS.
 //
-// Credential chain (same order as current util/aws/ SDK chain):
+// Credential chain:
 //   1. Environment vars:  AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
 //   2. Profile file:      ~/.aws/credentials  (AWS_SHARED_CREDENTIALS_FILE / AWS_PROFILE)
 //   3. Web identity IRSA: AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE -> STS
