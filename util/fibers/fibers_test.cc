@@ -39,6 +39,7 @@
 #include "util/fibers/simple_channel.h"
 #include "util/fibers/spinlock.h"
 #include "util/fibers/synchronization.h"
+#include "util/proactor_local.h"
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <sched.h>
@@ -1482,6 +1483,37 @@ TEST_F(FiberTest, Notify) {
   LOG(INFO) << "fb1 joined";
   done = true;
   fb2.Join();
+}
+
+TEST_F(FiberTest, ProactorLocalFollowsMigration) {
+  unique_ptr<Pool> pool{Pool::Epoll(2)};
+  ProactorLocal<unsigned> counts(pool->size());
+  pool->Run();
+  auto* from = pool->at(0);
+  auto* to = pool->at(1);
+  from->Await([&] {
+    ++counts.Local();
+    from->Migrate(to);
+    counts.Local() += 3;
+    to->Migrate(from);
+    ++counts.Local();
+  });
+  pool->Stop();
+  EXPECT_EQ(counts[0], 2u);
+  EXPECT_EQ(counts[1], 3u);
+}
+
+TEST_F(FiberTest, ProactorLocalSeparatesPoolSlots) {
+  unique_ptr<Pool> pool{Pool::Epoll(2)};
+  pool->Run();
+  ProactorLocal<atomic<unsigned>> values(pool->size());
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) { values.Local().store(10 + i); });
+  const auto& view = values;
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) {
+    EXPECT_EQ(&view.Local(), &view[i]);
+    EXPECT_EQ(view.Local().load(), 10 + i);
+  });
+  pool->Stop();
 }
 
 TEST_F(FiberTest, ProactorPoolRunDoesNotRetainMainFiberRef) {
