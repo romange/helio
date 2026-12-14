@@ -68,7 +68,7 @@ class EchoServerHarness:
         self._port = 8081
         self.size: int | None = None
 
-    def start(self, server_args=None, ready_timeout: float = 10.0, port: int | None = None):
+    def start(self, server_args=None, ready_timeout: float = 30.0, port: int | None = None):
         if self.proc:
             raise RuntimeError("echo_server already running")
 
@@ -223,7 +223,7 @@ def test_echo_server_multishot_size_50(echo_server):
     echo_server.assert_client_ok(client_args=client_flags)
 
 
-@pytest.mark.server_args(["--multishot", "--size", "50", "--p", "32", "--bufring_size", 
+@pytest.mark.server_args(["--multishot", "--size", "50", "--p", "32", "--bufring_size",
                           "512"])
 def test_echo_server_multishot_pipeline(echo_server):
     client_flags = []

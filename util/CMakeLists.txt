@@ -7,7 +7,3 @@ add_subdirectory(html)
 add_subdirectory(tls)
 add_subdirectory(http)
 add_subdirectory(cloud)
-
-if (WITH_AWS)
-  add_subdirectory(aws)
-endif()
