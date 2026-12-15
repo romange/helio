@@ -38,6 +38,8 @@ class UringSocket : public LinuxSocketBase {
                                           std::function<void(int)> on_pre_connect) final;
   ABSL_MUST_USE_RESULT error_code Close() final;
 
+  error_code CancelInFlightOps() final;
+
   io::Result<size_t> WriteSome(const iovec* v, uint32_t len) override;
 
   // Like WriteSome, but sends with IORING_OP_SEND_ZC / IORING_OP_SENDMSG_ZC. Returns once the
