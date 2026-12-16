@@ -70,10 +70,6 @@ void FiberQueue::Refill(unsigned count) {
     if (!wakes.empty() && waiters_.empty())
       has_waiters_.store(false, memory_order_relaxed);
   }
-
-  // This consumer may block in the batch it just drained.
-  if (!wakes.empty() && consumer_count_ > 1)
-    pull_ec_.notify();
 }
 
 void FiberQueue::Run() {
@@ -115,6 +111,12 @@ void FiberQueue::Run() {
       // Their tasks enter the ring now, and the producers can resume on their own threads while
       // we execute the batch, rather than waiting for it to finish.
       Refill(count);
+
+      // Our batch may block. If work is still visible in the ring, pass the wakeup on to a peer
+      // consumer: notifications are one per published task, and a peer that woke while the head
+      // slot was claimed but not yet written has already gone back to sleep.
+      if (consumer_count_ > 1 && !queue_.empty())
+        pull_ec_.notify();
 
       // Any-worker submitters (FiberQueueThreadPool::Add without an index) are not in the wait
       // line. Let them retry; they may find room here or on another worker.

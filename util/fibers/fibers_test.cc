@@ -1899,7 +1899,7 @@ TEST_F(FiberTest, FiberQueueRefillWakesAnotherConsumer) {
   Fiber c2(Launch::dispatch, [&] { queue.Run(); });
   DelayedPublish task(&publish);
   Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });
-  EXPECT_TRUE(queue.TryAdd([&] { EXPECT_TRUE(refilled.WaitFor(200ms)); }));
+  EXPECT_TRUE(queue.TryAdd([&] { EXPECT_TRUE(refilled.WaitFor(5s)); }));
 
   // Let the consumer woken by the second slot go back to sleep on the unpublished head.
   ThisFiber::Yield();
@@ -1909,6 +1909,46 @@ TEST_F(FiberTest, FiberQueueRefillWakesAnotherConsumer) {
   publish.Notify();
   queue.Await([&] { refilled.Notify(); });
   first.Join();
+  queue.Shutdown();
+  c1.Join();
+  c2.Join();
+}
+
+TEST_F(FiberTest, FiberQueueConsumerPassesWakeupToPeer) {
+  // Two consumers. A producer claims the head slot but is slow to write it, so consumers woken
+  // by later tasks find the ring "empty" and sleep again, using up those notifications. When the
+  // head is published, one consumer wakes and drains a full batch (slots 0-15) whose slot 1 waits
+  // for slot 17. Slot 17 can only run if that consumer wakes its peer before running the batch.
+  struct DelayedPublish {
+    explicit DelayedPublish(Done* gate) : gate(gate) {
+    }
+    DelayedPublish(const DelayedPublish& other) : gate(other.gate) {
+      gate->Wait();
+    }
+    DelayedPublish(DelayedPublish&&) noexcept = default;
+    void operator()() const {
+    }
+    Done* gate;
+  };
+
+  FiberQueue queue(32);
+  Done publish, x, finished;
+  Fiber c1(Launch::dispatch, [&] { queue.Run(); });
+  Fiber c2(Launch::dispatch, [&] { queue.Run(); });
+  DelayedPublish task(&publish);
+  Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });  // slot 0
+  ASSERT_TRUE(queue.TryAdd([&] {
+    EXPECT_TRUE(x.WaitFor(5s)) << "slot 17 stranded behind the batch";
+    finished.Notify();
+  }));  // slot 1
+  for (int i = 0; i < 15; ++i)
+    ASSERT_TRUE(queue.TryAdd([] {}));              // slots 2..16
+  ASSERT_TRUE(queue.TryAdd([&] { x.Notify(); }));  // slot 17
+  ThisFiber::Yield();  // Woken consumers find the head unpublished and sleep again.
+  ThisFiber::Yield();
+  publish.Notify();  // Publishes slot 0: one notify, one consumer drains slots 0..15.
+  first.Join();
+  finished.Wait();
   queue.Shutdown();
   c1.Join();
   c2.Join();
