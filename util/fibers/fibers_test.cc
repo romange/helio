@@ -1840,6 +1840,104 @@ TEST_P(EpollWakeTest, DispatchWakesIdleProactor) {
   EXPECT_FALSE(lost);
 }
 
+TEST_F(FiberTest, FiberQueueCrossThreadHandoff) {
+  constexpr unsigned kThreads = 6, kFibers = 128, kRounds = 16;
+  unique_ptr<Pool> pool(Pool::Epoll(kThreads));
+  pool->Run();
+  FiberQueue queue(64);
+  vector<unsigned> calls(kThreads * kFibers);
+  vector<Fiber> producers;
+  atomic_bool parked{false};
+  unsigned next = 0;
+
+  // Dispatch up to each producer's first suspension before starting the consumer.
+  // Their Await results must follow arrival order, and new work must not cut in line.
+  ASSERT_TRUE(queue.TryAdd([&] { EXPECT_FALSE(queue.TryAdd([] {})); }));
+  for (unsigned i = 0; i < calls.size(); ++i) {
+    producers.push_back(pool->at(i % kThreads)->LaunchFiber(Launch::dispatch, [&, i] {
+      EXPECT_EQ(queue.Await([&] { return next++; }), i);
+
+      // Keep submitting concurrently. Each Add must park at most once.
+      for (unsigned round = 0; round < kRounds; ++round) {
+        auto before = ThisFiber::GetPreemptCount();
+        bool blocked = queue.Add([&, i] { ++calls[i]; });
+        EXPECT_EQ(ThisFiber::GetPreemptCount() - before, unsigned(blocked));
+        if (blocked)
+          parked = true;
+      }
+    }));
+  }
+
+  Fiber consumer([&] { queue.Run(); });
+  for (auto& producer : producers)
+    producer.Join();
+  queue.Shutdown();
+  consumer.Join();
+  pool->Stop();
+  EXPECT_TRUE(parked.load());
+  EXPECT_EQ(next, producers.size());
+  EXPECT_THAT(calls, Each(kRounds));
+}
+
+TEST_F(FiberTest, FiberQueueRefillWakesAnotherConsumer) {
+  // Delay the producer's initial copy into the first slot, not a move during refill.
+  struct DelayedPublish {
+    explicit DelayedPublish(Done* gate) : gate(gate) {
+    }
+    DelayedPublish(const DelayedPublish& other) : gate(other.gate) {
+      gate->Wait();
+    }
+    DelayedPublish(DelayedPublish&&) noexcept = default;
+    void operator()() const {
+    }
+    Done* gate;
+  };
+
+  FiberQueue queue(2);
+  Done publish, refilled;
+  Fiber c1(Launch::dispatch, [&] { queue.Run(); });
+  Fiber c2(Launch::dispatch, [&] { queue.Run(); });
+  DelayedPublish task(&publish);
+  Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });
+  EXPECT_TRUE(queue.TryAdd([&] { EXPECT_TRUE(refilled.WaitFor(200ms)); }));
+
+  // Let the consumer woken by the second slot go back to sleep on the unpublished head.
+  ThisFiber::Yield();
+
+  // Notify doesn't yield, so Await parks before the first slot is published. Only the
+  // refill can wake the second consumer to run this task while the first batch waits.
+  publish.Notify();
+  queue.Await([&] { refilled.Notify(); });
+  first.Join();
+  queue.Shutdown();
+  c1.Join();
+  c2.Join();
+}
+
+TEST_F(FiberTest, FiberQueuePoolMixedSubmissions) {
+  FiberQueueThreadPool pool(1, 2);
+  Done started, release;
+  pool.Add(0, [&] {
+    started.Notify();
+    release.Wait();
+  });
+  started.Wait();
+  pool.Add(0, [] {});
+  pool.Add(0, [] {});
+
+  // The pinned task is handed a slot, but the any-worker submitter must still be notified
+  // to retry the pool. Neither task may be lost or submitted twice.
+  vector<int> order;
+  Fiber pinned(Launch::dispatch,
+               [&] { pool.Add(0, [&, value = make_unique<int>(1)] { order.push_back(*value); }); });
+  Fiber any(Launch::dispatch, [&] { pool.Add([&] { order.push_back(2); }); });
+  release.Notify();
+  pinned.Join();
+  any.Join();
+  pool.Shutdown();
+  EXPECT_THAT(order, ElementsAre(1, 2));
+}
+
 TEST_P(ProactorTest, BusyFiberQueueDoesNotStarveTimersOrBriefTasks) {
   FiberQueue queue;
   Fiber consumer, timer;

@@ -150,6 +150,11 @@ class ParkQueue {
     tail_ = node;
   }
 
+  // Returns the oldest node without detaching it, or nullptr if the queue is empty.
+  ParkNode* front() const noexcept {
+    return head_;
+  }
+
   // Detaches the oldest node, or returns nullptr if the queue is empty.
   ParkNode* Pop() noexcept {
     ParkNode* node = head_;
