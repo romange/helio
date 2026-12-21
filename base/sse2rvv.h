@@ -2977,8 +2977,8 @@ FORCE_INLINE __m64 _mm_sign_pi8(__m64 a, __m64 b) {
 
 FORCE_INLINE __m128i _mm_sll_epi16(__m128i a, __m128i count) {
   vint16m1_t _a = vreinterpretq_m128i_i16(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 15) {
     return vreinterpretq_i16_m128i(__riscv_vmv_v_x_i16m1(0, 8));
   }
@@ -2987,8 +2987,8 @@ FORCE_INLINE __m128i _mm_sll_epi16(__m128i a, __m128i count) {
 
 FORCE_INLINE __m128i _mm_sll_epi32(__m128i a, __m128i count) {
   vint32m1_t _a = vreinterpretq_m128i_i32(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 31) {
     return vreinterpretq_i32_m128i(__riscv_vmv_v_x_i32m1(0, 4));
   }
@@ -2997,8 +2997,8 @@ FORCE_INLINE __m128i _mm_sll_epi32(__m128i a, __m128i count) {
 
 FORCE_INLINE __m128i _mm_sll_epi64(__m128i a, __m128i count) {
   vint64m1_t _a = vreinterpretq_m128i_i64(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 63) {
     return vreinterpretq_i64_m128i(__riscv_vmv_v_x_i64m1(0, 2));
   }
@@ -3067,44 +3067,42 @@ FORCE_INLINE __m128 _mm_sqrt_ss(__m128 a) {
 
 FORCE_INLINE __m128i _mm_sra_epi16(__m128i a, __m128i count) {
   vint16m1_t _a = vreinterpretq_m128i_i16(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t count_non_vec = __riscv_vmv_x_s_i64m1_i64(_count);
-  int64_t count_non_vec_shift = count_non_vec >> 1;
-  vint16m1_t a_s = __riscv_vsra_vx_i16m1(_a, count_non_vec_shift, 8);
-  return vreinterpretq_i16_m128i(
-      __riscv_vsra_vx_i16m1(a_s, count_non_vec - count_non_vec_shift, 8));
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
+  if (shift > 15) {
+    shift = 15;
+  }
+  return vreinterpretq_i16_m128i(__riscv_vsra_vx_i16m1(_a, shift, 8));
 }
 
 FORCE_INLINE __m128i _mm_sra_epi32(__m128i a, __m128i count) {
   vint32m1_t _a = vreinterpretq_m128i_i32(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t count_non_vec = __riscv_vmv_x_s_i64m1_i64(_count);
-  int64_t count_non_vec_shift = count_non_vec >> 1;
-  vint32m1_t a_s = __riscv_vsra_vx_i32m1(_a, count_non_vec_shift, 4);
-  return vreinterpretq_i32_m128i(
-      __riscv_vsra_vx_i32m1(a_s, count_non_vec - count_non_vec_shift, 4));
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
+  if (shift > 31) {
+    shift = 31;
+  }
+  return vreinterpretq_i32_m128i(__riscv_vsra_vx_i32m1(_a, shift, 4));
 }
 
 FORCE_INLINE __m128i _mm_srai_epi16(__m128i a, int imm8) {
   vint16m1_t _a = vreinterpretq_m128i_i16(a);
-  int64_t imm8_shift = imm8 >> 1;
-  vint16m1_t a_s = __riscv_vsra_vx_i16m1(_a, imm8_shift, 8);
+  const int _imm8 = imm8 & 0xff;
   return vreinterpretq_i16_m128i(
-      __riscv_vsra_vx_i16m1(a_s, imm8 - imm8_shift, 8));
+      __riscv_vsra_vx_i16m1(_a, _imm8 > 15 ? 15 : _imm8, 8));
 }
 
 FORCE_INLINE __m128i _mm_srai_epi32(__m128i a, int imm8) {
   vint32m1_t _a = vreinterpretq_m128i_i32(a);
-  int64_t imm8_shift = imm8 >> 1;
-  vint32m1_t a_s = __riscv_vsra_vx_i32m1(_a, imm8_shift, 4);
+  const int _imm8 = imm8 & 0xff;
   return vreinterpretq_i32_m128i(
-      __riscv_vsra_vx_i32m1(a_s, imm8 - imm8_shift, 4));
+      __riscv_vsra_vx_i32m1(_a, _imm8 > 31 ? 31 : _imm8, 4));
 }
 
 FORCE_INLINE __m128i _mm_srl_epi16(__m128i a, __m128i count) {
   vuint16m1_t _a = vreinterpretq_m128i_u16(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 15) {
     return vreinterpretq_u16_m128i(__riscv_vmv_v_x_u16m1(0, 8));
   }
@@ -3113,8 +3111,8 @@ FORCE_INLINE __m128i _mm_srl_epi16(__m128i a, __m128i count) {
 
 FORCE_INLINE __m128i _mm_srl_epi32(__m128i a, __m128i count) {
   vuint32m1_t _a = vreinterpretq_m128i_u32(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 31) {
     return vreinterpretq_u32_m128i(__riscv_vmv_v_x_u32m1(0, 4));
   }
@@ -3123,8 +3121,8 @@ FORCE_INLINE __m128i _mm_srl_epi32(__m128i a, __m128i count) {
 
 FORCE_INLINE __m128i _mm_srl_epi64(__m128i a, __m128i count) {
   vuint64m1_t _a = vreinterpretq_m128i_u64(a);
-  vint64m1_t _count = vreinterpretq_m128i_i64(count);
-  int64_t shift = __riscv_vmv_x_s_i64m1_i64(_count);
+  vuint64m1_t _count = vreinterpretq_m128i_u64(count);
+  uint64_t shift = __riscv_vmv_x_s_u64m1_u64(_count);
   if (shift > 63) {
     return vreinterpretq_u64_m128i(__riscv_vmv_v_x_u64m1(0, 2));
   }
