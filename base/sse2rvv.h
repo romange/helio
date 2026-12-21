@@ -439,11 +439,27 @@ FORCE_INLINE __m128 _mm_addsub_ps(__m128 a, __m128 b) {
 }
 
 FORCE_INLINE __m128i _mm_alignr_epi8(__m128i a, __m128i b, int imm8) {
-  vuint8m2_t _a = __riscv_vlmul_ext_v_u8m1_u8m2(vreinterpretq_m128i_u8(a));
-  vuint8m2_t _b = __riscv_vlmul_ext_v_u8m1_u8m2(vreinterpretq_m128i_u8(b));
-  vuint8m2_t ab = __riscv_vslideup_vx_u8m2_tu(_b, _a, 16, 32);
-  return vreinterpretq_u8_m128i(__riscv_vlmul_trunc_v_u8m2_u8m1(
-      __riscv_vslidedown_vx_u8m2(ab, imm8, 32)));
+  const unsigned int shift = (unsigned int)(imm8 & 0xff);
+  if (shift == 0) {
+    return b;
+  }
+  if (shift == 16) {
+    return a;
+  }
+  if (shift >= 32) {
+    return vreinterpretq_u8_m128i(__riscv_vmv_v_x_u8m1(0, 16));
+  }
+  if (shift > 16) {
+    vuint8m1_t zeros = __riscv_vmv_v_x_u8m1(0, 16);
+    vuint8m1_t _a = vreinterpretq_m128i_u8(a);
+    return vreinterpretq_u8_m128i(
+        __riscv_vslidedown_vx_u8m1_tu(zeros, _a, shift - 16, 32 - shift));
+  }
+  vuint8m1_t _a = vreinterpretq_m128i_u8(a);
+  vuint8m1_t _b = vreinterpretq_m128i_u8(b);
+  vuint8m1_t lo = __riscv_vslidedown_vx_u8m1(_b, shift, 16 - shift);
+  return vreinterpretq_u8_m128i(
+      __riscv_vslideup_vx_u8m1_tu(lo, _a, 16 - shift, 16));
 }
 
 FORCE_INLINE __m64 _mm_alignr_pi8(__m64 a, __m64 b, int imm8) {
@@ -582,9 +598,17 @@ FORCE_INLINE __m128i _mm_bslli_si128(__m128i a, int imm8) {
 }
 
 FORCE_INLINE __m128i _mm_bsrli_si128(__m128i a, int imm8) {
+  const unsigned int shift = (unsigned int)(imm8 & 0xff);
+  if (shift == 0) {
+    return a;
+  }
+  vuint8m1_t zeros = __riscv_vmv_v_x_u8m1(0, 16);
+  if (shift >= 16) {
+    return vreinterpretq_u8_m128i(zeros);
+  }
   vuint8m1_t _a = vreinterpretq_m128i_u8(a);
   return vreinterpretq_u8_m128i(
-      __riscv_vslidedown_vx_u8m1(_a, imm8 & 0xff, 16));
+      __riscv_vslidedown_vx_u8m1_tu(zeros, _a, shift, 16 - shift));
 }
 
 FORCE_INLINE __m128 _mm_castpd_ps(__m128d a) {
@@ -3159,9 +3183,7 @@ FORCE_INLINE __m128i _mm_srli_epi64(__m128i a, int imm8) {
 }
 
 FORCE_INLINE __m128i _mm_srli_si128(__m128i a, int imm8) {
-  vuint8m1_t _a = vreinterpretq_m128i_u8(a);
-  return vreinterpretq_u8_m128i(
-      __riscv_vslidedown_vx_u8m1(_a, imm8 & 0xff, 16));
+  return _mm_bsrli_si128(a, imm8);
 }
 
 FORCE_INLINE void _mm_store_pd(double *mem_addr, __m128d a) {
@@ -3192,7 +3214,7 @@ FORCE_INLINE void _mm_store_sd(double *mem_addr, __m128d a) {
 }
 
 FORCE_INLINE void _mm_store_si128(__m128i *mem_addr, __m128i a) {
-  *mem_addr = a;
+  __riscv_vse8_v_i8m1((int8_t *)mem_addr, vreinterpretq_m128i_i8(a), 16);
 }
 
 FORCE_INLINE void _mm_store_ss(float *mem_addr, __m128 a) {
@@ -3263,7 +3285,7 @@ FORCE_INLINE void _mm_storeu_ps(float *mem_addr, __m128 a) {
 }
 
 FORCE_INLINE void _mm_storeu_si128(__m128i *mem_addr, __m128i a) {
-  *mem_addr = a;
+  __riscv_vse8_v_i8m1((int8_t *)mem_addr, vreinterpretq_m128i_i8(a), 16);
 }
 
 FORCE_INLINE void _mm_storeu_si16(void *mem_addr, __m128i a) {
