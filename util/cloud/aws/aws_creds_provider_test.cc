@@ -20,6 +20,29 @@ namespace cloud::aws {
 using namespace std;
 namespace h2 = boost::beast::http;
 
+// Unsets an environment variable and restores its original state on destruction.
+class ScopedEnv {
+ public:
+  explicit ScopedEnv(const char* name) : name_(name) {
+    if (const char* value = getenv(name); value) {
+      original_ = value;
+    }
+    unsetenv(name);
+  }
+
+  ~ScopedEnv() {
+    if (original_) {
+      setenv(name_, original_->c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+
+ private:
+  const char* name_;
+  optional<string> original_;
+};
+
 class AwsCredsProviderTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -86,9 +109,6 @@ TEST_F(AwsCredsProviderTest, ContainerCredsHeadersEmptyTokenOmitsHeader) {
 class AwsContainerCredsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    for (const char* name : kVars) {
-      unsetenv(name);
-    }
     setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent", 1);
     setenv("AWS_EC2_METADATA_DISABLED", "true", 1);
 
@@ -113,9 +133,6 @@ class AwsContainerCredsTest : public ::testing::Test {
   void TearDown() override {
     server_->Stop(true);
     pool_->Stop();
-    for (const char* name : kVars) {
-      unsetenv(name);
-    }
   }
 
   error_code Init(string_view host) {
@@ -125,15 +142,15 @@ class AwsContainerCredsTest : public ::testing::Test {
     return pool_->at(0)->Await([&] { return provider.Init(1000); });
   }
 
-  static constexpr const char* kVars[] = {"AWS_ACCESS_KEY_ID",
-                                          "AWS_SECRET_ACCESS_KEY",
-                                          "AWS_ROLE_ARN",
-                                          "AWS_SHARED_CREDENTIALS_FILE",
-                                          "AWS_EC2_METADATA_DISABLED",
-                                          "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-                                          "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-                                          "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-                                          "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"};
+  ScopedEnv access_key_id_{"AWS_ACCESS_KEY_ID"};
+  ScopedEnv secret_access_key_{"AWS_SECRET_ACCESS_KEY"};
+  ScopedEnv role_arn_{"AWS_ROLE_ARN"};
+  ScopedEnv shared_credentials_file_{"AWS_SHARED_CREDENTIALS_FILE"};
+  ScopedEnv metadata_disabled_{"AWS_EC2_METADATA_DISABLED"};
+  ScopedEnv relative_uri_{"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"};
+  ScopedEnv full_uri_{"AWS_CONTAINER_CREDENTIALS_FULL_URI"};
+  ScopedEnv token_{"AWS_CONTAINER_AUTHORIZATION_TOKEN"};
+  ScopedEnv token_file_{"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"};
 
   unique_ptr<ProactorPool> pool_;
   unique_ptr<AcceptServer> server_;
@@ -145,7 +162,7 @@ class AwsContainerCredsTest : public ::testing::Test {
 
 TEST_F(AwsContainerCredsTest, TokenSentToLoopback) {
   setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", " token\n", 1);
-  for (const char* host : {"127.0.0.1", "localhost"}) {
+  for (const char* host : {"127.0.0.1", "localhost", "LOCALHOST"}) {
     auth_header_.reset();
     EXPECT_FALSE(Init(host)) << host;
     EXPECT_EQ(auth_header_, "token") << host;

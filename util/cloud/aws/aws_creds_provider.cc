@@ -110,7 +110,8 @@ bool IsTokenSafeHost(const string& host) {
   if (inet_pton(AF_INET, host.c_str(), &addr) == 1 && (ntohl(addr.s_addr) >> 24) == 127) {
     return true;
   }
-  return host == "localhost" || host == "169.254.170.2" || host == "169.254.170.23";
+  return absl::EqualsIgnoreCase(host, "localhost") || host == "169.254.170.2" ||
+         host == "169.254.170.23";
 }
 
 // Parses credentials JSON from IMDS or container endpoint:
