@@ -10,6 +10,7 @@
 #include <absl/strings/strip.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
+#include <arpa/inet.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <rapidjson/document.h>
@@ -100,6 +101,17 @@ string CanonicalQueryString(string_view query) {
     absl::StrAppend(&result, args[i].first, "=", args[i].second);
   }
   return result;
+}
+
+// Hosts that may receive the container-credentials auth token over plain HTTP: loopback and the
+// ECS / EKS Pod Identity link-local addresses.
+bool IsTokenSafeHost(const string& host) {
+  in_addr addr;
+  if (inet_pton(AF_INET, host.c_str(), &addr) == 1 && (ntohl(addr.s_addr) >> 24) == 127) {
+    return true;
+  }
+  return absl::EqualsIgnoreCase(host, "localhost") || host == "169.254.170.2" ||
+         host == "169.254.170.23";
 }
 
 // Parses credentials JSON from IMDS or container endpoint:
@@ -460,17 +472,26 @@ error_code AwsCredsProvider::TryContainerCreds() {
   // Read optional bearer token.
   string auth_token;
   if (const char* tok = getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN")) {
-    auth_token = tok;
-  } else if (const char* tok_file = getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")) {
+    auth_token = absl::StripAsciiWhitespace(tok);
+  } else if (const char* tok_file = getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+             tok_file && *tok_file) {
     auto tok_res = io::ReadFileToString(tok_file);
-    if (tok_res) {
-      auth_token = absl::StripAsciiWhitespace(*tok_res);
+    if (!tok_res) {
+      LOG(WARNING) << "aws: failed to read container authorization token file " << tok_file;
+      return make_error_code(errc::not_supported);
     }
+    auth_token = absl::StripAsciiWhitespace(*tok_res);
   }
 
   vector<pair<string, string>> headers = ContainerCredsHeaders(auth_token);
 
   auto [host, port, path, is_https] = ParseHttpUrl(uri);
+  if (!auth_token.empty() && !is_https && !IsTokenSafeHost(host)) {
+    LOG(WARNING) << "aws: not sending the container authorization token over plain HTTP to "
+                 << host;
+    return make_error_code(errc::not_supported);
+  }
+
   SSL_CTX* ssl_ctx = nullptr;
   if (is_https) {
     ssl_ctx = GetSslCtx();
