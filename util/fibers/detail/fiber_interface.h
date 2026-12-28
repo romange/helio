@@ -147,7 +147,7 @@ class FiberInterface {
 
   void Yield();
 
-  // inline. Returns true if the fiber timed out by reaching tp.
+  // inline. Returns true if the fiber timed out by reaching tp. time_point::max() waits forever.
   bool WaitUntil(std::chrono::steady_clock::time_point tp);
 
   // Schedules another fiber without switching to it.

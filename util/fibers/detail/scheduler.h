@@ -82,7 +82,7 @@ class Scheduler {
 
   ::boost::context::fiber_context Preempt(bool yield);
 
-  // Returns true if the fiber timed out by reaching tp.
+  // Returns true if the fiber timed out by reaching tp. time_point::max() waits forever.
   bool WaitUntil(std::chrono::steady_clock::time_point tp, FiberInterface* me);
 
   // Assumes HasReady() is true.

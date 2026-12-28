@@ -428,8 +428,12 @@ bool Scheduler::WaitUntil(chrono::steady_clock::time_point tp, FiberInterface* m
   DCHECK(!me->sleep_hook.is_linked());
   DCHECK(!me->list_hook.is_linked());
 
+  // ProcessSleep() marks a timed out fiber with time_point::max(). A caller that passes the same
+  // value waits forever, so it stays out of the sleep queue and never times out.
+  const bool has_deadline = tp != chrono::steady_clock::time_point::max();
   me->tp_ = tp;
-  sleep_queue_.insert(*me);
+  if (has_deadline)
+    sleep_queue_.insert(*me);
   auto fc = Preempt(false);
   DCHECK(!fc);
   DCHECK(!me->sleep_hook.is_linked());
@@ -437,9 +441,7 @@ bool Scheduler::WaitUntil(chrono::steady_clock::time_point tp, FiberInterface* m
   // End a claimable wait. If it timed out, a notifier may still find our waiter until the caller
   // unlinks it, and skips it since the wait is no longer claimable.
   me->wait_claim_.store(FiberInterface::kNoClaim, memory_order_relaxed);
-  bool has_timed_out = (me->tp_ == chrono::steady_clock::time_point::max());
-
-  return has_timed_out;
+  return has_deadline && me->tp_ == chrono::steady_clock::time_point::max();
 }
 
 bool Scheduler::ServicePendingWork(uint64_t& now) {

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include "util/fibers/proactor_base.h"
 
 namespace util {
@@ -37,6 +39,10 @@ class EpollProactor : public ProactorBase {
   // Returns the handler id for the armed event.
   unsigned Arm(int fd, CbType cb, uint32_t event_mask);
   void Disarm(int fd, unsigned arm_index);
+
+  // The timeout in milliseconds for polling events until `duration` passes, rounded up. Durations
+  // that do not fit are capped, so the caller must recompute the timeout after an early wakeup.
+  static int PollTimeoutMs(std::chrono::steady_clock::duration duration);
 
   int ev_loop_fd() const {
     return epoll_fd_;

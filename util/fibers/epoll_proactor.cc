@@ -8,6 +8,10 @@
 #include <signal.h>
 #include <string.h>
 
+#include <algorithm>
+#include <chrono>
+#include <limits>
+
 #ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/syscall.h>
@@ -213,6 +217,13 @@ unsigned EpollProactor::RunBoundedIoWork(unsigned max_items) {
   return count;
 }
 
+int EpollProactor::PollTimeoutMs(chrono::steady_clock::duration duration) {
+  // epoll_wait() uses millisecond precision. If we block for less than the precise deadline,
+  // we cause unnecessary spinning and an elevated CPU usage. Therefore, we round up.
+  const int64_t ms = chrono::ceil<chrono::milliseconds>(duration).count();
+  return min<int64_t>(ms, numeric_limits<int>::max());
+}
+
 void EpollProactor::MainLoop(detail::Scheduler* scheduler) {
   VLOG(1) << "EpollProactor::MainLoop";
 
@@ -288,11 +299,7 @@ void EpollProactor::MainLoop(detail::Scheduler* scheduler) {
       auto tp = scheduler->NextSleepPoint();
       auto now = chrono::steady_clock::now();
       if (now < tp) {
-        auto ns = chrono::duration_cast<chrono::nanoseconds>(tp - now).count();
-
-        // epoll_wait() uses millisecond precision. If we block for less than the precise deadline,
-        // we cause unnesessary spinning and an elevated CPU usage. Therefore, we round up.
-        timeout = (ns + 1000'000 - 1) / 1000'000;
+        timeout = PollTimeoutMs(tp - now);
       } else {
         timeout = 0;
       }

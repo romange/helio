@@ -98,6 +98,7 @@ class CondVarAny {
     }
   }
 
+  // time_point::max() waits forever.
   template <typename LockType>
   std::cv_status wait_until(LockType& lt, std::chrono::steady_clock::time_point tp);
 
