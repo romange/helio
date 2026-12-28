@@ -5,6 +5,7 @@
 #include "util/fibers/fibers.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/functional/function_ref.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 #include <arpa/inet.h>
@@ -15,6 +16,7 @@
 #include <boost/intrusive/slist.hpp>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -105,9 +107,12 @@ class ThreadsafeDeathTestEnv : public testing::Environment {
 testing::Environment* const kThreadsafeDeathTestEnv =
     testing::AddGlobalTestEnvironment(new ThreadsafeDeathTestEnv);
 
-class FiberTest : public testing::Test {
- public:
-};
+class FiberTest : public testing::Test {};
+
+template <typename Range> void JoinFibers(Range& fibers) {
+  for (auto& fb : fibers)
+    fb.Join();
+}
 
 TEST_F(FiberTest, DnsResolveImmediateCompletion) {
   static const bool initialized = [] {
@@ -181,76 +186,36 @@ ProactorThread::ProactorThread(unsigned index, ProactorBase::Kind kind) {
   init_done.Wait();
 }
 
-// Struct to combine proactor type and IP version parameters
-struct TestParams {
-  string_view proactor_type;
-  bool use_ipv6;
+static auto MakeProactorThreads(unsigned count, ProactorBase::Kind kind) {
+  vector<unique_ptr<ProactorThread>> threads;
+  threads.reserve(count);
+  for (unsigned i = 0; i < count; ++i)
+    threads.push_back(make_unique<ProactorThread>(i, kind));
+  return threads;
+}
 
-  TestParams(string_view type, bool ipv6) : proactor_type(type), use_ipv6(ipv6) {
-  }
-
-  string ToString() const {
-    string ip_ver = use_ipv6 ? "IPv6" : "IPv4";
-    return string(proactor_type) + "_" + ip_ver;
-  }
-};
-
-class ProactorTest : public testing::TestWithParam<TestParams> {
- protected:
-  static unique_ptr<ProactorThread> CreateProactorThread() {
-    string_view param = GetParam().proactor_type;
-    if (param == "epoll") {
-      return make_unique<ProactorThread>(0, ProactorBase::EPOLL);
-    }
-    if (param == "uring") {
-      return make_unique<ProactorThread>(0, ProactorBase::IOURING);
-    }
-
-    LOG(FATAL) << "Unknown param: " << param;
-    return nullptr;
-  }
-
-  void SetUp() final {
-    proactor_th_ = CreateProactorThread();
-    const TestInfo* const test_info = UnitTest::GetInstance()->current_test_info();
-    LOG(INFO) << "Starting " << test_info->name() << " with " << (UseIPv6() ? "IPv6" : "IPv4");
-  }
-
-  void TearDown() final {
-    proactor_th_.reset();
-  }
-
-  ProactorBase* proactor() {
-    return proactor_th_->get();
-  }
-
-  // Return the proactor type parameter
-  string_view GetProactorType() const {
-    return GetParam().proactor_type;
-  }
-
-  // Return whether to use IPv6
-  bool UseIPv6() const {
-    return GetParam().use_ipv6;
-  }
-
-  using IoResult = int;
-
-  std::unique_ptr<ProactorThread> proactor_th_;
-};
-
-INSTANTIATE_TEST_SUITE_P(Engines, ProactorTest,
-                         testing::Values(TestParams("epoll", false)  // epoll with IPv4
-                                         ,
-                                         TestParams("epoll", true)  // epoll with IPv6
+constexpr ProactorBase::Kind kBackends[] = {
+    ProactorBase::EPOLL,
 #ifdef __linux__
-                                         ,
-                                         TestParams("uring", false)  // uring with IPv4
-                                         ,
-                                         TestParams("uring", true)  // uring with IPv6
+    ProactorBase::IOURING,
 #endif
-                                         ),
-                         [](const auto& info) { return info.param.ToString(); });
+};
+
+static string BackendName(const TestParamInfo<ProactorBase::Kind>& info) {
+  return info.param == ProactorBase::EPOLL ? "epoll" : "uring";
+}
+
+class ProactorTest : public testing::TestWithParam<ProactorBase::Kind> {
+ protected:
+  ProactorBase* proactor() {
+    return proactor_th_.get();
+  }
+
+ private:
+  ProactorThread proactor_th_{0, GetParam()};
+};
+
+INSTANTIATE_TEST_SUITE_P(Engines, ProactorTest, testing::ValuesIn(kBackends), BackendName);
 
 struct SlistMember {
   boost::intrusive::slist_member_hook<boost::intrusive::link_mode<boost::intrusive::safe_link>>
@@ -282,13 +247,8 @@ TEST_F(FiberTest, SListSafe) {
 // threads. Also ensure the legacy unqualified names are not used on proactor threads.
 TEST_F(FiberTest, FiberNamesIncludeProactorIndex) {
   constexpr unsigned kNumProactors = 4;
-  vector<unique_ptr<ProactorThread>> proactor_threads;
+  auto proactor_threads = MakeProactorThreads(kNumProactors, ProactorBase::EPOLL);
   vector<string> fiber_names;
-  proactor_threads.reserve(kNumProactors);
-
-  for (unsigned index = 0; index < kNumProactors; ++index) {
-    proactor_threads.emplace_back(make_unique<ProactorThread>(index, ProactorBase::Kind::EPOLL));
-  }
 
   for (const auto& proactor_thread : proactor_threads) {
     proactor_thread->get()->Await([&] {
@@ -348,6 +308,19 @@ class OnIdleTestProactor : public EpollProactor {
     return on_idle_arr_.capacity();
   }
 };
+
+void RunIdleTest(absl::FunctionRef<void(OnIdleTestProactor&)> test) {
+  OnIdleTestProactor proactor;
+  thread runner([&] {
+    proactor.Init(0);
+    proactor.DispatchBrief([&] {
+      test(proactor);
+      proactor.Stop();
+    });
+    proactor.Run();
+  });
+  runner.join();
+}
 
 void SpinForUsec(uint64_t usec) {
   uint64_t start = base::CycleClock::Now();
@@ -409,164 +382,116 @@ TEST_F(FiberTest, SuspendHookRuntimeStaysWithOutgoingFiber) {
   next.Join();
 }
 
-TEST_F(FiberTest, OnIdleRunStatsAccumulateUntilUnregistered) {
-  OnIdleTestProactor proactor;
-  thread runner([&] {
-    proactor.Init(0);
-    proactor.DispatchBrief([&] {
-      unsigned calls = 0;
-      string task_name(80, 'x');
-      proactor.AddOnIdleTask(
-          [&] {
-            if (++calls == 3) {
-              SpinForUsec(2000);
-              return -1;
-            }
-            return int(ProactorBase::kOnIdleMaxLevel);
-          },
-          task_name);
-
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      const auto& stats = detail::GetOnIdleRunStats();
-      EXPECT_EQ(2, stats.calls);
-      EXPECT_EQ(stats.slow_calls == 0, stats.worst_task.empty());
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-
-      EXPECT_EQ(3, stats.calls);
-      EXPECT_GE(stats.slow_calls, 1);
-      EXPECT_GE(stats.max_cycles, base::CycleClock::FromUsec(2000));
-      EXPECT_GE(stats.cycles, stats.max_cycles);
-      EXPECT_EQ(task_name, stats.worst_task);
-      proactor.Stop();
-    });
-    proactor.Run();
-  });
-  runner.join();
-}
-
-TEST_F(FiberTest, OnIdleRunStatsResetWithDispatchRuntime) {
-  OnIdleTestProactor proactor;
-  thread runner([&] {
-    proactor.Init(0);
-    proactor.DispatchBrief([&] {
-      proactor.AddOnIdleTask(
-          [] {
+TEST_F(FiberTest, OnIdleRunStats) {
+  RunIdleTest([](OnIdleTestProactor& proactor) {
+    unsigned calls = 0;
+    string task_name(80, 'x');
+    proactor.AddOnIdleTask(
+        [&] {
+          if (++calls == 3) {
             SpinForUsec(2000);
-            return int(ProactorBase::kOnIdleMaxLevel);
-          },
-          "repeated-idle");
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
+            return -1;
+          }
+          return int(ProactorBase::kOnIdleMaxLevel);
+        },
+        task_name);
+
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    const auto& stats = detail::GetOnIdleRunStats();
+    EXPECT_EQ(2, stats.calls);
+    EXPECT_EQ(stats.slow_calls == 0, stats.worst_task.empty());
+    EXPECT_FALSE(proactor.RunOnIdleTasks());
+    EXPECT_FALSE(proactor.RunOnIdleTasks());
+
+    EXPECT_EQ(3, stats.calls);
+    EXPECT_GE(stats.slow_calls, 1);
+    EXPECT_GE(stats.max_cycles, base::CycleClock::FromUsec(2000));
+    EXPECT_GE(stats.cycles, stats.max_cycles);
+    EXPECT_EQ(task_name, stats.worst_task);
+
+    auto expect_reset = [&] {
+      EXPECT_EQ(0, stats.calls);
+      EXPECT_EQ(0, stats.cycles);
+      EXPECT_EQ(0, stats.max_cycles);
+      EXPECT_EQ(0, stats.slow_calls);
+      EXPECT_TRUE(stats.worst_task.empty());
+    };
+    proactor.IdleEnd(base::CycleClock::Now());
+    expect_reset();
+
+    // Dispatching a worker resets the stats when the dispatcher resumes.
+    proactor.AddOnIdleTask(
+        [] {
+          SpinForUsec(2000);
+          return int(ProactorBase::kOnIdleMaxLevel);
+        },
+        "repeated-idle");
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_EQ(2, stats.calls);
+
+    Fiber(Launch::dispatch, "idle-stats-worker", [] {
       EXPECT_EQ(2, detail::GetOnIdleRunStats().calls);
+    }).Join();
 
-      Fiber(Launch::dispatch, "idle-stats-worker", [] {
-        EXPECT_EQ(2, detail::GetOnIdleRunStats().calls);
-      }).Join();
+    expect_reset();
 
-      const auto& stats = detail::GetOnIdleRunStats();
-      EXPECT_EQ(0, stats.calls);
-      EXPECT_EQ(0, stats.cycles);
-      EXPECT_EQ(0, stats.max_cycles);
-      EXPECT_EQ(0, stats.slow_calls);
-      EXPECT_TRUE(stats.worst_task.empty());
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_EQ(1, stats.calls);
+    proactor.IdleEnd(base::CycleClock::Now());
+    expect_reset();
 
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_EQ(1, stats.calls);
-      proactor.IdleEnd(base::CycleClock::Now());
-      EXPECT_EQ(0, stats.calls);
-      EXPECT_EQ(0, stats.cycles);
-      EXPECT_EQ(0, stats.max_cycles);
-      EXPECT_EQ(0, stats.slow_calls);
-      EXPECT_TRUE(stats.worst_task.empty());
-
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_EQ(1, stats.calls);
-      EXPECT_TRUE(proactor.RemoveOnIdleTask(0));
-      proactor.Stop();
-    });
-    proactor.Run();
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_EQ(1, stats.calls);
+    EXPECT_TRUE(proactor.RemoveOnIdleTask(0));
   });
-  runner.join();
 }
 
 TEST_F(FiberTest, OnIdleCallbackCanGrowRegistry) {
-  OnIdleTestProactor proactor;
-  thread runner([&] {
-    proactor.Init(0);
-    proactor.DispatchBrief([&] {
-      vector<uint32_t> added;
-      string task_name(80, 'g');
-      uint32_t id = proactor.AddOnIdleTask(
-          [&] {
-            auto* current = &proactor;
-            auto* ids = &added;
-            size_t capacity = current->OnIdleCapacity();
-            for (size_t i = 0; i < capacity; ++i) {
-              ids->push_back(current->AddOnIdleTask([] { return -1; }));
-            }
-            SpinForUsec(2000);
-            return int(ProactorBase::kOnIdleMaxLevel);
-          },
-          task_name);
+  RunIdleTest([](OnIdleTestProactor& proactor) {
+    vector<uint32_t> added;
+    string task_name(80, 'g');
+    uint32_t id = proactor.AddOnIdleTask(
+        [&] {
+          auto* current = &proactor;
+          auto* ids = &added;
+          size_t capacity = current->OnIdleCapacity();
+          for (size_t i = 0; i < capacity; ++i) {
+            ids->push_back(current->AddOnIdleTask([] { return -1; }));
+          }
+          SpinForUsec(2000);
+          return int(ProactorBase::kOnIdleMaxLevel);
+        },
+        task_name);
 
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_EQ(1, detail::GetOnIdleRunStats().calls);
-      EXPECT_EQ(task_name, detail::GetOnIdleRunStats().worst_task);
-      EXPECT_TRUE(proactor.RemoveOnIdleTask(id));
-      for (uint32_t added_id : added)
-        EXPECT_TRUE(proactor.RemoveOnIdleTask(added_id));
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-      proactor.Stop();
-    });
-    proactor.Run();
+    EXPECT_TRUE(proactor.RunOnIdleTasks());
+    EXPECT_EQ(1, detail::GetOnIdleRunStats().calls);
+    EXPECT_EQ(task_name, detail::GetOnIdleRunStats().worst_task);
+    EXPECT_TRUE(proactor.RemoveOnIdleTask(id));
+    for (uint32_t added_id : added)
+      EXPECT_TRUE(proactor.RemoveOnIdleTask(added_id));
+    EXPECT_FALSE(proactor.RunOnIdleTasks());
   });
-  runner.join();
 }
 
 TEST_F(FiberTest, OnIdleCallbackCanRemoveItself) {
-  OnIdleTestProactor proactor;
-  thread runner([&] {
-    proactor.Init(0);
-    proactor.DispatchBrief([&] {
-      proactor.AddOnIdleTask(
-          [&] {
-            auto* current = &proactor;
-            SpinForUsec(2000);
-            EXPECT_TRUE(current->RemoveOnIdleTask(0));
-            return int(ProactorBase::kOnIdleMaxLevel);
-          },
-          string(80, 'r'));
-
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-      const auto& stats = detail::GetOnIdleRunStats();
-      EXPECT_EQ(1, stats.calls);
-      EXPECT_EQ(1, stats.slow_calls);
-      EXPECT_GE(stats.max_cycles, base::CycleClock::FromUsec(2000));
-      EXPECT_TRUE(stats.worst_task.empty());
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-      proactor.Stop();
-    });
-    proactor.Run();
-  });
-  runner.join();
-}
-
-TEST_F(FiberTest, OnIdleCallbackRemovalPreservesReplacement) {
-  OnIdleTestProactor proactor;
-  thread runner([&] {
-    proactor.Init(0);
-    proactor.DispatchBrief([&] {
+  for (bool replace : {false, true}) {
+    RunIdleTest([replace](OnIdleTestProactor& proactor) {
+      SCOPED_TRACE(replace);
       unsigned replacement_calls = 0;
       uint32_t replacement_id = UINT32_MAX;
       proactor.AddOnIdleTask(
           [&] {
+            // Removing the callback destroys its captures.
             auto* current = &proactor;
             auto* calls = &replacement_calls;
             auto* id = &replacement_id;
+            bool add_replacement = replace;
             SpinForUsec(2000);
             EXPECT_TRUE(current->RemoveOnIdleTask(0));
+            if (!add_replacement)
+              return int(ProactorBase::kOnIdleMaxLevel);
             *id = current->AddOnIdleTask([calls] {
               ++*calls;
               return -1;
@@ -575,21 +500,23 @@ TEST_F(FiberTest, OnIdleCallbackRemovalPreservesReplacement) {
           },
           string(80, 'o'));
 
-      EXPECT_TRUE(proactor.RunOnIdleTasks());
-      EXPECT_EQ(0, replacement_id);
+      EXPECT_EQ(replace, proactor.RunOnIdleTasks());
+      const auto& stats = detail::GetOnIdleRunStats();
+      EXPECT_EQ(1, stats.calls);
+      EXPECT_EQ(1, stats.slow_calls);
+      EXPECT_GE(stats.max_cycles, base::CycleClock::FromUsec(2000));
+      EXPECT_TRUE(stats.worst_task.empty());
       EXPECT_EQ(0, replacement_calls);
-      EXPECT_EQ(1, detail::GetOnIdleRunStats().calls);
-      EXPECT_TRUE(detail::GetOnIdleRunStats().worst_task.empty());
 
       EXPECT_FALSE(proactor.RunOnIdleTasks());
-      EXPECT_EQ(1, replacement_calls);
-      EXPECT_EQ(2, detail::GetOnIdleRunStats().calls);
-      EXPECT_FALSE(proactor.RunOnIdleTasks());
-      proactor.Stop();
+      if (replace) {
+        EXPECT_EQ(0, replacement_id);
+        EXPECT_EQ(1, replacement_calls);
+        EXPECT_EQ(2, stats.calls);
+        EXPECT_FALSE(proactor.RunOnIdleTasks());
+      }
     });
-    proactor.Run();
-  });
-  runner.join();
+  }
 }
 
 TEST_F(FiberTest, Stack) {
@@ -725,8 +652,7 @@ static void BM_FiberYieldRing(benchmark::State& state) {
   uint64_t switches = FiberSwitchEpoch() - before;
 
   stop = true;
-  for (auto& fiber : fibers)
-    fiber.Join();
+  JoinFibers(fibers);
   state.counters["switches"] = benchmark::Counter(switches, benchmark::Counter::kIsRate);
   state.SetItemsProcessed(state.iterations() * state.range(0));
 }
@@ -771,8 +697,7 @@ static void BM_FiberRemoteWake(benchmark::State& state) {
   request_ec.notify();
   peer.join();
   load_stop = true;
-  for (auto& fiber : fibers)
-    fiber.Join();
+  JoinFibers(fibers);
 }
 BENCHMARK(BM_FiberRemoteWake)->Arg(64)->Arg(256)->UseManualTime();
 
@@ -1465,14 +1390,18 @@ TEST_F(FiberTest, CleanExit) {
 
 #endif
 
+static constexpr unsigned kTimeoutIterations = 1000;
+
+static void WaitForTimeouts(EventCount& ec) {
+  for (unsigned i = 0; i < kTimeoutIterations; ++i) {
+    EXPECT_EQ(cv_status::timeout,
+              ec.await_until([] { return false; }, chrono::steady_clock::now() + 10us));
+  }
+}
+
 TEST_F(FiberTest, Notify) {
   EventCount ec;
-  Fiber fb1([&] {
-    for (unsigned i = 0; i < 1000; ++i) {
-      ec.await_until([] { return false; }, chrono::steady_clock::now() + 10us);
-    }
-  });
-
+  Fiber fb1([&] { WaitForTimeouts(ec); });
   bool done{false};
   Fiber fb2([&] {
     while (!done) {
@@ -1487,10 +1416,19 @@ TEST_F(FiberTest, Notify) {
   fb2.Join();
 }
 
-TEST_F(FiberTest, ProactorLocalFollowsMigration) {
+TEST_F(FiberTest, ProactorLocalPoolSlotsAndMigration) {
   unique_ptr<Pool> pool{Pool::Epoll(2)};
   ProactorLocal<unsigned> counts(pool->size());
   pool->Run();
+
+  ProactorLocal<atomic<unsigned>> values(pool->size());
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) { values.Local().store(10 + i); });
+  const auto& view = values;
+  pool->AwaitBrief([&](unsigned i, ProactorBase*) {
+    EXPECT_EQ(&view.Local(), &view[i]);
+    EXPECT_EQ(view.Local().load(), 10 + i);
+  });
+
   auto* from = pool->at(0);
   auto* to = pool->at(1);
   from->Await([&] {
@@ -1503,19 +1441,6 @@ TEST_F(FiberTest, ProactorLocalFollowsMigration) {
   pool->Stop();
   EXPECT_EQ(counts[0], 2u);
   EXPECT_EQ(counts[1], 3u);
-}
-
-TEST_F(FiberTest, ProactorLocalSeparatesPoolSlots) {
-  unique_ptr<Pool> pool{Pool::Epoll(2)};
-  pool->Run();
-  ProactorLocal<atomic<unsigned>> values(pool->size());
-  pool->AwaitBrief([&](unsigned i, ProactorBase*) { values.Local().store(10 + i); });
-  const auto& view = values;
-  pool->AwaitBrief([&](unsigned i, ProactorBase*) {
-    EXPECT_EQ(&view.Local(), &view[i]);
-    EXPECT_EQ(view.Local().load(), 10 + i);
-  });
-  pool->Stop();
 }
 
 TEST_F(FiberTest, ProactorPoolRunDoesNotRetainMainFiberRef) {
@@ -1742,14 +1667,16 @@ TEST_F(FiberTest, ScopeGuardCallerCheck) {
 
 TEST_P(ProactorTest, DnsResolveAddress) {
   proactor()->Await([&] {
-    const char* host = UseIPv6() ? "2001:db8::1234" : "192.0.2.1";
-    auto address = DnsResolve(host, 100, proactor());
-    ASSERT_TRUE(address) << address.error();
-    EXPECT_EQ(*address, boost::asio::ip::make_address(host));
+    for (const char* host : {"192.0.2.1", "2001:db8::1234"}) {
+      SCOPED_TRACE(host);
+      auto address = DnsResolve(host, 100, proactor());
+      ASSERT_TRUE(address) << address.error();
+      EXPECT_EQ(*address, boost::asio::ip::make_address(host));
 
-    char text[INET6_ADDRSTRLEN];
-    ASSERT_FALSE(DnsResolve(host, 100, text, proactor()));
-    EXPECT_STREQ(text, host);
+      char text[INET6_ADDRSTRLEN];
+      ASSERT_FALSE(DnsResolve(host, 100, text, proactor()));
+      EXPECT_STREQ(text, host);
+    }
 
     auto invalid = DnsResolve("test.onion", 100, proactor());
     ASSERT_FALSE(invalid);
@@ -1813,11 +1740,10 @@ TEST_P(ProactorTest, AwaitBrief) {
   EXPECT_EQ(15, j);
 }
 
-// One producer cannot reach the uring window, and the IP family is irrelevant.
+// One producer cannot reach the uring window.
 class EpollWakeTest : public ProactorTest {};
 
-INSTANTIATE_TEST_SUITE_P(Epoll, EpollWakeTest, testing::Values(TestParams("epoll", false)),
-                         [](const auto& info) { return info.param.ToString(); });
+INSTANTIATE_TEST_SUITE_P(Epoll, EpollWakeTest, testing::Values(ProactorBase::EPOLL), BackendName);
 
 // Back-to-back dispatches, like AwaitBrief chains; with no timers a lost wakeup never heals.
 TEST_P(EpollWakeTest, DispatchWakesIdleProactor) {
@@ -1869,8 +1795,7 @@ TEST_F(FiberTest, FiberQueueCrossThreadHandoff) {
   }
 
   Fiber consumer([&] { queue.Run(); });
-  for (auto& producer : producers)
-    producer.Join();
+  JoinFibers(producers);
   queue.Shutdown();
   consumer.Join();
   pool->Stop();
@@ -1879,7 +1804,7 @@ TEST_F(FiberTest, FiberQueueCrossThreadHandoff) {
   EXPECT_THAT(calls, Each(kRounds));
 }
 
-TEST_F(FiberTest, FiberQueueRefillWakesAnotherConsumer) {
+TEST_F(FiberTest, FiberQueueConsumerPassesWakeupToPeer) {
   // Delay the producer's initial copy into the first slot, not a move during refill.
   struct DelayedPublish {
     explicit DelayedPublish(Done* gate) : gate(gate) {
@@ -1893,65 +1818,42 @@ TEST_F(FiberTest, FiberQueueRefillWakesAnotherConsumer) {
     Done* gate;
   };
 
-  FiberQueue queue(2);
-  Done publish, refilled;
-  Fiber c1(Launch::dispatch, [&] { queue.Run(); });
-  Fiber c2(Launch::dispatch, [&] { queue.Run(); });
-  DelayedPublish task(&publish);
-  Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });
-  EXPECT_TRUE(queue.TryAdd([&] { EXPECT_TRUE(refilled.WaitFor(5s)); }));
+  for (unsigned capacity : {2u, 32u}) {
+    SCOPED_TRACE(capacity);
+    FiberQueue queue(capacity);
+    Done publish, peer_ran, finished;
+    Fiber c1(Launch::dispatch, [&] { queue.Run(); });
+    Fiber c2(Launch::dispatch, [&] { queue.Run(); });
+    DelayedPublish task(&publish);
+    Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });  // slot 0
+    EXPECT_TRUE(queue.TryAdd([&] {
+      EXPECT_TRUE(peer_ran.WaitFor(5s));
+      finished.Notify();
+    }));  // slot 1
 
-  // Let the consumer woken by the second slot go back to sleep on the unpublished head.
-  ThisFiber::Yield();
-
-  // Notify doesn't yield, so Await parks before the first slot is published. Only the
-  // refill can wake the second consumer to run this task while the first batch waits.
-  publish.Notify();
-  queue.Await([&] { refilled.Notify(); });
-  first.Join();
-  queue.Shutdown();
-  c1.Join();
-  c2.Join();
-}
-
-TEST_F(FiberTest, FiberQueueConsumerPassesWakeupToPeer) {
-  // Two consumers. A producer claims the head slot but is slow to write it, so consumers woken
-  // by later tasks find the ring "empty" and sleep again, using up those notifications. When the
-  // head is published, one consumer wakes and drains a full batch (slots 0-15) whose slot 1 waits
-  // for slot 17. Slot 17 can only run if that consumer wakes its peer before running the batch.
-  struct DelayedPublish {
-    explicit DelayedPublish(Done* gate) : gate(gate) {
+    auto peer_task = [&] { peer_ran.Notify(); };
+    if (capacity == 2) {
+      // The woken consumer sleeps again on the unpublished head. Notify doesn't yield,
+      // so Await parks before slot 0 is published. Only the refill can wake the peer.
+      ThisFiber::Yield();
+      publish.Notify();
+      queue.Await(peer_task);
+    } else {
+      // Slot 17 is outside the first batch (0..15). The consumer draining that batch
+      // must wake its peer before running slot 1, which waits for slot 17.
+      for (int i = 2; i <= 16; ++i)
+        EXPECT_TRUE(queue.TryAdd([] {}));
+      EXPECT_TRUE(queue.TryAdd(peer_task));
+      ThisFiber::Yield();
+      ThisFiber::Yield();
+      publish.Notify();
     }
-    DelayedPublish(const DelayedPublish& other) : gate(other.gate) {
-      gate->Wait();
-    }
-    DelayedPublish(DelayedPublish&&) noexcept = default;
-    void operator()() const {
-    }
-    Done* gate;
-  };
-
-  FiberQueue queue(32);
-  Done publish, x, finished;
-  Fiber c1(Launch::dispatch, [&] { queue.Run(); });
-  Fiber c2(Launch::dispatch, [&] { queue.Run(); });
-  DelayedPublish task(&publish);
-  Fiber first(Launch::dispatch, [&] { EXPECT_TRUE(queue.TryAdd(task)); });  // slot 0
-  ASSERT_TRUE(queue.TryAdd([&] {
-    EXPECT_TRUE(x.WaitFor(5s)) << "slot 17 stranded behind the batch";
-    finished.Notify();
-  }));  // slot 1
-  for (int i = 0; i < 15; ++i)
-    ASSERT_TRUE(queue.TryAdd([] {}));              // slots 2..16
-  ASSERT_TRUE(queue.TryAdd([&] { x.Notify(); }));  // slot 17
-  ThisFiber::Yield();  // Woken consumers find the head unpublished and sleep again.
-  ThisFiber::Yield();
-  publish.Notify();  // Publishes slot 0: one notify, one consumer drains slots 0..15.
-  first.Join();
-  finished.Wait();
-  queue.Shutdown();
-  c1.Join();
-  c2.Join();
+    first.Join();
+    finished.Wait();
+    queue.Shutdown();
+    c1.Join();
+    c2.Join();
+  }
 }
 
 TEST_F(FiberTest, FiberQueuePoolMixedSubmissions) {
@@ -2040,7 +1942,7 @@ TEST_P(ProactorTest, BusyFiberQueueDoesNotStarveTimersOrBriefTasks) {
 }
 
 TEST_P(ProactorTest, AdaptivePoll) {
-  if (GetProactorType() != "uring") {
+  if (GetParam() != ProactorBase::IOURING) {
     GTEST_SKIP() << "Only UringProactor implements adaptive polling";
   }
 
@@ -2140,17 +2042,13 @@ constexpr unsigned kNumThreads = 16;
 
 TEST_P(ProactorTest, MultiParking) {
   EventCount ec;
-  unique_ptr<ProactorThread> ths[kNumThreads];
+  auto ths = MakeProactorThreads(kNumThreads, GetParam());
   atomic_uint num_started{0};
   Fiber fbs[kNumThreads][kNumFibers];
 
   for (unsigned i = 0; i < kNumThreads; ++i) {
-    ths[i] = CreateProactorThread();
-  }
-
-  for (unsigned i = 0; i < kNumThreads; ++i) {
     for (unsigned j = 0; j < kNumFibers; ++j) {
-      fbs[i][j] = ths[i]->proactor->LaunchFiber(StrCat("test", i, "/", j), [&] {
+      fbs[i][j] = ths[i]->get()->LaunchFiber(StrCat("test", i, "/", j), [&] {
         num_started.fetch_add(1, std::memory_order_relaxed);
         ec.notify();
 
@@ -2160,7 +2058,7 @@ TEST_P(ProactorTest, MultiParking) {
         for (unsigned iter = 0; iter < 10; ++iter) {
           for (unsigned k = 0; k < kNumThreads; ++k) {
             DVLOG(2) << name << " " << pthread_self() << " -> " << iter << "/" << k;
-            ths[k]->proactor->AwaitBrief([=] {});
+            ths[k]->get()->AwaitBrief([] {});
           }
         }
 
@@ -2172,112 +2070,68 @@ TEST_P(ProactorTest, MultiParking) {
   ec.await([&] { return num_started == kNumThreads * kNumFibers; });
   LOG(INFO) << "After the first await";
 
-  for (auto& fb_arr : fbs) {
-    for (auto& fb : fb_arr)
-      fb.Join();
-  }
-
-  LOG(INFO) << "After fiber join";
-  for (auto& th : ths)
-    th.reset();
+  for (auto& fb_arr : fbs)
+    JoinFibers(fb_arr);
 }
 
 TEST_P(ProactorTest, NotifyRemote2) {
   constexpr unsigned kNumThreads = 32;
 
-  unique_ptr<ProactorThread> ths[kNumThreads];
+  auto ths = MakeProactorThreads(kNumThreads, GetParam());
   vector<Fiber> fbs;
 
   for (unsigned i = 0; i < kNumThreads; ++i) {
-    ths[i] = CreateProactorThread();
-  }
-
-  for (unsigned i = 0; i < kNumThreads; ++i) {
     for (unsigned j = 0; j < 20; ++j) {
-      fbs.push_back(ths[i]->proactor->LaunchFiber(StrCat("test", i, "/", j), [i, &ths] {
+      fbs.push_back(ths[i]->get()->LaunchFiber(StrCat("test", i, "/", j), [i, &ths] {
         for (unsigned iter = 0; iter < 1000; ++iter) {
-          unsigned idx = (i + iter) % kNumThreads;
-
-          ths[idx]->proactor->AwaitBrief([] {});
-
-          idx = (idx + 1) % kNumThreads;
-          ths[idx]->proactor->AwaitBrief([] {});
-
-          idx = (idx + 1) % kNumThreads;
-          ths[idx]->proactor->AwaitBrief([] {});
+          for (unsigned offset = 0; offset < 3; ++offset)
+            ths[(i + iter + offset) % kNumThreads]->get()->AwaitBrief([] {});
         }
       }));
     }
   }
 
-  for (auto& fb_arr : fbs)
-    fb_arr.Join();
-
-  LOG(INFO) << "After fiber join";
-  for (auto& th : ths)
-    th.reset();
+  JoinFibers(fbs);
 }
 
 TEST_P(ProactorTest, NotifyMyself) {
-  unique_ptr<ProactorThread> ths[2];
-
-  for (unsigned i = 0; i < 2; ++i) {
-    ths[i] = CreateProactorThread();
-  }
-
   Fiber fbs[2];
   EventCount ec;
   atomic_uint num_ended{0};
+  auto ths = MakeProactorThreads(2, GetParam());
   for (unsigned i = 0; i < 2; ++i) {
-    fbs[i] =
-        ths[i]->proactor->LaunchFiber(StrCat("test", i), [&, other = ths[1 - i]->proactor.get()] {
-          for (unsigned iter = 0; iter < 200; ++iter) {
-            Fiber([&, other] {
-              other->AwaitBrief([] {});
-              num_ended.fetch_add(1, std::memory_order_relaxed);
-              ec.notify();
-            }).Detach();
-          }
-        });
+    fbs[i] = ths[i]->get()->LaunchFiber(StrCat("test", i), [&, other = ths[1 - i]->get()] {
+      for (unsigned iter = 0; iter < 200; ++iter) {
+        Fiber([&, other] {
+          other->AwaitBrief([] {});
+          num_ended.fetch_add(1, std::memory_order_relaxed);
+          ec.notify();
+        }).Detach();
+      }
+    });
   }
 
-  for (auto& fb : fbs)
-    fb.Join();
+  JoinFibers(fbs);
   ec.await([&] { return num_ended == 400; });
-
-  for (auto& th : ths)
-    th.reset();
 }
 
 TEST_P(ProactorTest, Migrate) {
   ProactorThread pth(0, proactor()->GetKind());
 
-  pid_t dest_tid = pth.get()->AwaitBrief([&] { return my_gettid(); });
-
-  Fiber fb = proactor()->LaunchFiber([&] {
-    // Originally I used pthread_self(). However it is declared as 'attribute ((const))'
-    // thus it allows compiler to eliminate subsequent calls to this function.
-    // Therefore I use syscall variant to get fresh values.
-    pid_t tid1 = my_gettid();
-    LOG(INFO) << "Source pid " << tid1 << ", dest pid " << dest_tid;
-    proactor()->Migrate(pth.get());
-    LOG(INFO) << "After migrate";
-    ASSERT_EQ(dest_tid, my_gettid());
-  });
-  fb.Join();
-}
-
-TEST_P(ProactorTest, ScopeGuardMigrate) {
-  ProactorThread pth(0, proactor()->GetKind());
+  // pthread_self() is declared const, so the compiler may reuse its value across migration.
+  auto dest_tid = pth.get()->AwaitBrief([] { return my_gettid(); });
   constexpr uint8_t kLastScope = ThisFiber::kScopeCount - 1;
 
   Fiber fb = proactor()->LaunchFiber([&] {
+    auto source_tid = my_gettid();
+    EXPECT_NE(source_tid, dest_tid);
     EXPECT_EQ(ThisFiber::GetScopeDepth(0), 0);
     EXPECT_EQ(ThisFiber::GetScopeDepth(kLastScope), 0);
     {
       ScopeGuard<0> first;
       ScopeGuard<kLastScope> last;
       proactor()->Migrate(pth.get());
+      EXPECT_EQ(dest_tid, my_gettid());
       EXPECT_EQ(ProactorBase::me(), pth.get());
       EXPECT_EQ(ThisFiber::GetScopeDepth(0), 1);
       EXPECT_EQ(ThisFiber::GetScopeDepth(kLastScope), 1);
@@ -2285,6 +2139,7 @@ TEST_P(ProactorTest, ScopeGuardMigrate) {
     EXPECT_EQ(ThisFiber::GetScopeDepth(0), 0);
     EXPECT_EQ(ThisFiber::GetScopeDepth(kLastScope), 0);
     pth.get()->Migrate(proactor());
+    EXPECT_EQ(source_tid, my_gettid());
     EXPECT_EQ(ThisFiber::GetScopeDepth(0), 0);
     EXPECT_EQ(ThisFiber::GetScopeDepth(kLastScope), 0);
   });
@@ -2300,29 +2155,6 @@ TEST_P(ProactorTest, LeakOnFiber) {
     // Uncomment to see the leak reported in ASAN.
     delete leak;
   });
-}
-
-TEST_P(ProactorTest, NotifyRemote) {
-  EventCount ec;
-  Done done;
-  proactor()->Await([&] {
-    for (unsigned i = 0; i < 1000; ++i) {
-      ec.await_until([] { return false; }, chrono::steady_clock::now() + 10us);
-    }
-    done.Notify();
-  });
-
-  bool keep_run{true};
-  Fiber fb2([&] {
-    while (keep_run) {
-      ec.notify();
-      ThisFiber::SleepFor(1us);
-    }
-  });
-
-  done.Wait();
-  keep_run = false;
-  fb2.Join();
 }
 
 TEST_F(FiberTest, ParkQueueWakesInFifoOrder) {
@@ -2354,9 +2186,7 @@ TEST_F(FiberTest, ParkQueueWakesInFifoOrder) {
   WakeList wakes;
   EXPECT_FALSE(queue.WakeOne(&wakes));
 
-  for (auto& fb : fbs) {
-    fb.Join();
-  }
+  JoinFibers(fbs);
   EXPECT_THAT(order, ElementsAre(0, 1, 2));
 }
 
@@ -2399,9 +2229,7 @@ TEST_F(FiberTest, ParkQueueWakeAllSplicesIntoList) {
     EXPECT_TRUE(queue.empty());
     queue.WakeAll(&wakes);  // An empty queue leaves the list unchanged.
   }
-  for (auto& fb : fbs) {
-    fb.Join();
-  }
+  JoinFibers(fbs);
   EXPECT_THAT(woken, UnorderedElementsAre(0, 1, 2, 3));
 
   // The queue is reusable after WakeAll() detaches its chain.
@@ -2498,7 +2326,7 @@ TEST_P(ProactorTest, ParkWakeArrivesBeforePark) {
 // before waking, so the woken fiber proceeds without re-checking under the lock.
 TEST_P(ProactorTest, ParkHandoffPingPong) {
   constexpr unsigned kRounds = 20000;
-  unique_ptr<ProactorThread> other = CreateProactorThread();
+  ProactorThread other(0, GetParam());
   base::SpinLock lock;
   unsigned turn = 0;           // Protected by `lock`.
   ParkNode* parked = nullptr;  // Protected by `lock`.
@@ -2529,7 +2357,7 @@ TEST_P(ProactorTest, ParkHandoffPingPong) {
   };
 
   Fiber fb0 = proactor()->LaunchFiber("player0", [&] { player(0); });
-  Fiber fb1 = other->proactor->LaunchFiber("player1", [&] { player(1); });
+  Fiber fb1 = other.get()->LaunchFiber("player1", [&] { player(1); });
   fb0.Join();
   fb1.Join();
 
@@ -2545,10 +2373,7 @@ TEST_P(ProactorTest, ParkQueueWakeAllAcrossThreads) {
   constexpr unsigned kWaiters = kThreads * kFibersPerThread;
   constexpr unsigned kRounds = 200;
 
-  unique_ptr<ProactorThread> ths[kThreads];
-  for (auto& th : ths) {
-    th = CreateProactorThread();
-  }
+  auto ths = MakeProactorThreads(kThreads, GetParam());
 
   base::SpinLock lock;
   ParkQueue queue;           // Protected by `lock`.
@@ -2558,7 +2383,7 @@ TEST_P(ProactorTest, ParkQueueWakeAllAcrossThreads) {
   vector<Fiber> fbs;
 
   for (unsigned i = 0; i < kWaiters; ++i) {
-    ProactorBase* p = ths[i % kThreads]->proactor.get();
+    ProactorBase* p = ths[i % kThreads]->get();
     fbs.push_back(p->LaunchFiber(StrCat("waiter", i), [&] {
       unsigned seen = 0;
 
@@ -2591,9 +2416,7 @@ TEST_P(ProactorTest, ParkQueueWakeAllAcrossThreads) {
     queue.WakeAll(&wakes);
   }
 
-  for (auto& fb : fbs) {
-    fb.Join();
-  }
+  JoinFibers(fbs);
   EXPECT_EQ(published.load(), kRounds * kWaiters);
   EXPECT_EQ(arrivals.load(), kRounds * kWaiters);
   EXPECT_TRUE(queue.empty());
@@ -2610,62 +2433,100 @@ TEST_P(ProactorTest, BriefDontBlock) {
 }
 
 TEST_P(ProactorTest, Timeout) {
+  auto race_notifications = [&](auto consume, auto notify) {
+    auto consumer = proactor()->LaunchFiber("consumer", consume);
+    Fiber producer("producer", [&] {
+      for (unsigned i = 0; i < kTimeoutIterations; ++i) {
+        notify();
+        ThisFiber::SleepFor(1us);
+      }
+    });
+    consumer.Join();
+    producer.Join();
+  };
+
+  // A false predicate must time out both with and without remote notifications.
   EventCount ec;
+  auto wait = [&] { WaitForTimeouts(ec); };
+  proactor()->Await(wait);
+  race_notifications(wait, [&] { ec.notify(); });
 
-  auto consumer_fb = proactor()->LaunchFiber("consumer", [&] {
-    for (unsigned i = 0; i < 1000; ++i) {
-      ec.await_until([] { return false; }, chrono::steady_clock::now() + 10us);
-    }
-    LOG(INFO) << "Consumer done";
-  });
-
-  Fiber producer_fb("producer", [&] {
-    for (unsigned i = 0; i < 1000; ++i) {
-      ec.notify();
-      ThisFiber::SleepFor(1us);
-    }
-    LOG(INFO) << "Producer done";
-  });
-
-  LOG(INFO) << "Before join ";
-  consumer_fb.Join();
-  producer_fb.Join();
-}
-
-// Like Timeout, but for CondVar: a remote notification that races with the timeout must not wake
-// the consumer once it timed out, since relocking the mutex may suspend it.
-TEST_P(ProactorTest, CondVarTimeout) {
+  // A late notification must not wake a timed-out consumer suspended relocking the mutex.
   Mutex mu;
   CondVar cv;
-
-  auto consumer_fb = proactor()->LaunchFiber("consumer", [&] {
-    unique_lock lk(mu);
-    for (unsigned i = 0; i < 1000; ++i) {
-      cv.wait_until(lk, chrono::steady_clock::now() + 10us);
-    }
-  });
-
-  Fiber producer_fb("producer", [&] {
-    for (unsigned i = 0; i < 1000; ++i) {
-      {
+  race_notifications(
+      [&] {
+        unique_lock lk(mu);
+        for (unsigned i = 0; i < kTimeoutIterations; ++i)
+          cv.wait_until(lk, chrono::steady_clock::now() + 10us);
+      },
+      [&] {
         lock_guard lk(mu);
         cv.notify_one();
-      }
-      ThisFiber::SleepFor(1us);
-    }
+      });
+}
+
+// A notification must neither end an infinite wait early nor be reported as a timeout.
+TEST_P(ProactorTest, WaitForever) {
+  constexpr auto kForever = chrono::steady_clock::time_point::max();
+
+  // Notified by a fiber of the same thread, first while the condition does not hold yet.
+  proactor()->Await([&] {
+    auto check_wait = [](auto wait, auto notify) {
+      bool ready = false;
+      Fiber waiter(Launch::dispatch, "waiter", [&] {
+        wait([&] { return ready; });
+        EXPECT_TRUE(ready);
+      });
+      notify();
+      ThisFiber::Yield();
+      ready = true;
+      notify();
+      waiter.Join();
+    };
+
+    EventCount ec;
+    check_wait([&](auto pred) { EXPECT_EQ(cv_status::no_timeout, ec.await_until(pred, kForever)); },
+               [&] { EXPECT_TRUE(ec.notify()); });
+
+    CondVarAny cv;
+    NoOpLock lk;
+    check_wait([&](auto pred) { EXPECT_TRUE(cv.wait_until(lk, kForever, pred)); },
+               [&] { cv.notify_one(); });
   });
 
-  consumer_fb.Join();
-  producer_fb.Join();
+  // Notified by another thread.
+  EventCount ec;
+  atomic_bool ready{false};
+  Fiber waiter = proactor()->LaunchFiber("waiter", [&] {
+    EXPECT_EQ(cv_status::no_timeout,
+              ec.await_until([&] { return ready.load(memory_order_relaxed); }, kForever));
+    EXPECT_TRUE(ready.load());
+  });
+  while (!ec.notify()) {
+    ThisFiber::SleepFor(10us);
+  }
+  ready.store(true, memory_order_relaxed);
+  ec.notify();
+  waiter.Join();
+}
+
+TEST_F(FiberTest, EpollPollTimeout) {
+  EXPECT_EQ(0, EpollProactor::PollTimeoutMs(0ns));
+  EXPECT_EQ(1, EpollProactor::PollTimeoutMs(1ns));
+  EXPECT_EQ(1, EpollProactor::PollTimeoutMs(1ms));
+  EXPECT_EQ(2, EpollProactor::PollTimeoutMs(1ms + 1ns));
+
+  // Longer than INT_MAX and UINT32_MAX milliseconds.
+  constexpr int kMaxTimeout = numeric_limits<int>::max();
+  EXPECT_EQ(kMaxTimeout, EpollProactor::PollTimeoutMs(chrono::hours(24 * 30)));
+  EXPECT_EQ(kMaxTimeout, EpollProactor::PollTimeoutMs(chrono::hours(24 * 50)));
+  EXPECT_EQ(kMaxTimeout, EpollProactor::PollTimeoutMs(chrono::steady_clock::duration::max()));
 }
 
 TEST_P(ProactorTest, Mutex) {
-  unique_ptr<ProactorThread> ths[kNumThreads];
+  auto ths = MakeProactorThreads(kNumThreads, GetParam());
   Fiber fbs[kNumThreads];
-
-  for (unsigned i = 0; i < kNumThreads; ++i) {
-    ths[i] = CreateProactorThread();
-  }
 
   Mutex mu;
 
@@ -2673,94 +2534,87 @@ TEST_P(ProactorTest, Mutex) {
     fbs[i] = ths[i]->get()->LaunchFiber([&] { lock_guard lk(mu); });
   }
 
-  for (auto& fb : fbs)
-    fb.Join();
-
-  for (auto& th : ths)
-    th.reset();
+  JoinFibers(fbs);
 }
 
 TEST_P(ProactorTest, DragonflyBug1591) {
-  auto sock = std::unique_ptr<FiberSocketBase>(proactor()->CreateSocket());
-  auto sock2 = std::unique_ptr<FiberSocketBase>(proactor()->CreateSocket());
+  for (bool ipv6 : {false, true}) {
+    SCOPED_TRACE(ipv6 ? "IPv6" : "IPv4");
+    auto sock = std::unique_ptr<FiberSocketBase>(proactor()->CreateSocket());
+    auto sock2 = std::unique_ptr<FiberSocketBase>(proactor()->CreateSocket());
 
-  int next_step = 0;
-  auto start_step = [&next_step](int step) {
-    while (next_step < step) {
-      ThisFiber::Yield();
-    }
-    LOG(INFO) << "step " << step;
-  };
-  auto end_step = [&next_step]() { next_step++; };
+    int next_step = 0;
+    auto start_step = [&next_step](int step) {
+      while (next_step < step) {
+        ThisFiber::Yield();
+      }
+      LOG(INFO) << "step " << step;
+    };
+    auto end_step = [&next_step]() { next_step++; };
 
-  Mutex m1, m2;
-  auto fb_server = proactor()->LaunchFiber("server", [&] {
-    start_step(0);
+    Mutex m1, m2;
+    auto fb_server = proactor()->LaunchFiber("server", [&] {
+      start_step(0);
 
-    // Create the correct socket type based on IP version
-    if (UseIPv6()) {
-      auto create_ec = sock->Create(AF_INET6);
-      ASSERT_FALSE(create_ec) << create_ec.message();
-    }
+      // Create the correct socket type based on IP version
+      if (ipv6) {
+        auto create_ec = sock->Create(AF_INET6);
+        ASSERT_FALSE(create_ec) << create_ec.message();
+      }
 
-    auto ec = sock->Listen(0, /*backlog=*/10);
-    ASSERT_FALSE(ec) << ec.message();
-    end_step();
+      auto ec = sock->Listen(0, /*backlog=*/10);
+      ASSERT_FALSE(ec) << ec.message();
+      end_step();
 
-    start_step(2);
-    FiberSocketBase::AcceptResult a_res = sock->Accept();
-    a_res.value()->SetProactor(proactor());
-    ASSERT_TRUE(a_res.has_value()) << a_res.error().message();
-    unique_ptr<FiberSocketBase> guard(a_res.value());
+      start_step(2);
+      FiberSocketBase::AcceptResult a_res = sock->Accept();
+      a_res.value()->SetProactor(proactor());
+      ASSERT_TRUE(a_res.has_value()) << a_res.error().message();
+      unique_ptr<FiberSocketBase> guard(a_res.value());
 
-    m1.lock();
-    end_step();
+      m1.lock();
+      end_step();
 
-    start_step(4);
-    for (size_t i = 0; i < 100; i++) {
-      ec = a_res.value()->Write(io::Buffer("TRIGGERS A READ IN THE OTHER SOCKET"sv));
-      ThisFiber::SleepFor(1ms);
-    }
+      start_step(4);
+      for (size_t i = 0; i < 100; i++) {
+        ec = a_res.value()->Write(io::Buffer("TRIGGERS A READ IN THE OTHER SOCKET"sv));
+        ThisFiber::SleepFor(1ms);
+      }
 
-    ec = a_res.value()->Close();
-    ec = sock->Close();
+      ec = a_res.value()->Close();
+      ec = sock->Close();
 
-    m1.unlock();
-    end_step();
-  });
+      m1.unlock();
+      end_step();
+    });
 
-  auto fb_client = proactor()->LaunchFiber("client", [&] {
-    start_step(1);
+    auto fb_client = proactor()->LaunchFiber("client", [&] {
+      start_step(1);
 
-    // Use IPv4 or IPv6 address based on the parameter
-    boost::asio::ip::address localhost;
-    if (UseIPv6()) {
-      localhost = boost::asio::ip::make_address("::1");  // IPv6 loopback
-    } else {
-      localhost = boost::asio::ip::make_address("127.0.0.1");  // IPv4 loopback
-    }
-    auto ep = FiberSocketBase::endpoint_type{localhost, sock->LocalEndpoint().port()};
-    auto ec = sock2->Connect(ep);
-    end_step();
+      auto localhost = boost::asio::ip::make_address(ipv6 ? "::1" : "127.0.0.1");
+      auto ep = FiberSocketBase::endpoint_type{localhost, sock->LocalEndpoint().port()};
+      auto ec = sock2->Connect(ep);
+      end_step();
 
-    start_step(3);
-    ASSERT_FALSE(ec) << ec.message();
-    uint8_t buf[128];
-    // This triggers the dangling read_req_ bug on timeout.
-    sock2->set_timeout(1);
-    auto res = sock2->Recv(buf);
-    ASSERT_FALSE(res.has_value()) << "Receive should fail on timeout";
-    end_step();
+      start_step(3);
+      ASSERT_FALSE(ec) << ec.message();
+      uint8_t buf[128];
+      // This triggers the dangling read_req_ bug on timeout.
+      sock2->set_timeout(1);
+      auto res = sock2->Recv(buf);
+      ASSERT_FALSE(res.has_value()) << "Receive should fail on timeout";
+      end_step();
 
-    // Now try to acquire the lock. Since it was acquired by the other fiber in step #2,
-    // this will stall. Make sure that we don't get spurios wakeups because of the socket.
-    m1.lock();
-    m1.unlock();
-    ec = sock2->Close();
-  });
+      // Now try to acquire the lock. Since it was acquired by the other fiber in step #2,
+      // this will stall. Make sure that we don't get spurios wakeups because of the socket.
+      m1.lock();
+      m1.unlock();
+      ec = sock2->Close();
+    });
 
-  fb_client.Join();
-  fb_server.Join();
+    fb_client.Join();
+    fb_server.Join();
+  }
 }
 
 TEST_P(ProactorTest, DumpFiberStacks) {
@@ -2820,8 +2674,7 @@ TEST_P(ProactorTest, Mixed) {
     });
     fibers.emplace_back(std::move(fb));
   }
-  for (auto& fb : fibers)
-    fb.Join();
+  JoinFibers(fibers);
 }
 
 TEST_P(ProactorTest, FiberFile) {
@@ -2837,7 +2690,7 @@ TEST_P(ProactorTest, FiberFile) {
 }
 
 TEST_P(ProactorTest, ReadyFdsDoNotStarveScheduler) {
-  if (GetProactorType() == "uring") {
+  if (GetParam() == ProactorBase::IOURING) {
     GTEST_SKIP() << "Skipped test on uring";
   }
 
@@ -2928,10 +2781,7 @@ TEST_F(FiberTest, SimpleChannelPopRace) {
 
   using Channel = SimpleChannel<int, base::mpmc_bounded_queue<int>>;
 
-  vector<unique_ptr<ProactorThread>> proactor_threads;
-  for (unsigned i = 0; i < kNumProducers + 1; i++) {
-    proactor_threads.push_back(make_unique<ProactorThread>(i, ProactorBase::EPOLL));
-  }
+  auto proactor_threads = MakeProactorThreads(kNumProducers + 1, ProactorBase::EPOLL);
 
   for (unsigned iter = 0; iter < kIterations; iter++) {
     Channel channel(2, kNumProducers);
@@ -2959,8 +2809,7 @@ TEST_F(FiberTest, SimpleChannelPopRace) {
       }));
     }
 
-    for (auto& fb : fibers)
-      fb.Join();
+    JoinFibers(fibers);
 
     ASSERT_EQ(missed, 0) << "Pop() has a TOCTOU race: items pushed between "
                             "TryPop and IsClosing checks are lost, iter "
@@ -2973,27 +2822,7 @@ TEST_F(FiberTest, SimpleChannelPopRace) {
 // Persistent Waiter Tests ---
 //
 
-// Basic persistence - notifyAll fires callback multiple times, waiter stays linked.
-TEST_F(FiberTest, PersistentWaiterNotifyAll) {
-  EventCount ec;
-  unsigned counter{};
-  auto cb = [&counter] { ++counter; };
-  detail::Waiter waiter{cb};
-
-  auto sub = ec.subscribe_persistent(&waiter);
-  EXPECT_TRUE(waiter.IsLinked());
-
-  ec.notifyAll();
-  ec.notifyAll();
-  ec.notifyAll();
-
-  EXPECT_EQ(counter, 3u);
-  EXPECT_TRUE(waiter.IsLinked());
-  EXPECT_TRUE(waiter.is_persistent());
-}
-
-// SubKey RAII - destruction unlinks and resets persistent flag.
-TEST_F(FiberTest, PersistentWaiterSubKeyRAII) {
+TEST_F(FiberTest, PersistentWaiterNotifications) {
   EventCount ec;
   unsigned counter{};
   auto cb = [&counter] { ++counter; };
@@ -3004,60 +2833,39 @@ TEST_F(FiberTest, PersistentWaiterSubKeyRAII) {
     EXPECT_TRUE(waiter.IsLinked());
     EXPECT_TRUE(waiter.is_persistent());
 
+    // A single persistent waiter can receive repeated notify() as well as notifyAll().
+    ec.notify();
+    ec.notify();
+    EXPECT_EQ(counter, 2u);
+    EXPECT_TRUE(waiter.IsLinked());
+    for (unsigned i = 0; i < 3; ++i)
+      ec.notifyAll();
+    EXPECT_EQ(counter, 5u);
+    EXPECT_TRUE(waiter.IsLinked());
+    EXPECT_TRUE(waiter.is_persistent());
+
+    // With a one-shot fiber behind the persistent waiter, only broadcast is safe.
+    bool ready = false;
+    Fiber fb(Launch::dispatch, "oneshot", [&] { ec.await([&] { return ready; }); });
+#ifndef NDEBUG
+    EXPECT_DEATH(ec.notify(), "causes starvation");
+#endif
+    ready = true;
     ec.notifyAll();
-    EXPECT_EQ(counter, 1u);
-  }  // SubKey destroyed here
+    fb.Join();
+    EXPECT_EQ(counter, 6u);
+    EXPECT_TRUE(waiter.IsLinked());
+  }
 
   EXPECT_FALSE(waiter.IsLinked());
   EXPECT_FALSE(waiter.is_persistent());
 
   // Subsequent notifications must not reach the unlinked waiter.
   ec.notifyAll();
-  EXPECT_EQ(counter, 1u);
+  EXPECT_EQ(counter, 6u);
 }
 
-// notify() on a single persistent waiter - no starvation DCHECK.
-TEST_F(FiberTest, PersistentWaiterNotifyOneSingle) {
-  EventCount ec;
-  unsigned counter{};
-  auto cb = [&counter] { ++counter; };
-  detail::Waiter waiter{cb};
-
-  auto sub = ec.subscribe_persistent(&waiter);
-
-  // Only one waiter in the queue: &front == &back, so no DCHECK fires.
-  ec.notify();
-  ec.notify();
-
-  EXPECT_EQ(counter, 2u);
-  EXPECT_TRUE(waiter.IsLinked());
-}
-
-// Mixed queue via notifyAll - persistent stays, one-shot fiber wakes.
-TEST_F(FiberTest, PersistentWaiterMixedNotifyAll) {
-  EventCount ec;
-  unsigned persistent_count{};
-  auto cb = [&persistent_count] { ++persistent_count; };
-  detail::Waiter waiter{cb};
-
-  auto sub = ec.subscribe_persistent(&waiter);
-
-  bool fiber_woke{false};
-  Fiber fb(Launch::dispatch, "oneshot", [&] { ec.await([&] { return fiber_woke; }); });
-
-  // Both waiters are now in the queue. Fire notifyAll.
-  fiber_woke = true;
-  ec.notifyAll();
-
-  fb.Join();
-
-  // Persistent waiter got the notification, one-shot fiber completed.
-  EXPECT_GE(persistent_count, 1u);
-  EXPECT_TRUE(waiter.IsLinked());
-}
-
-// SubKey move semantics - ownership transfers correctly.
-TEST_F(FiberTest, PersistentWaiterSubKeyMove) {
+TEST_F(FiberTest, PersistentWaiterSubKeyMoveAndReuse) {
   EventCount ec;
   unsigned counter{};
   auto cb = [&counter] { ++counter; };
@@ -3071,6 +2879,7 @@ TEST_F(FiberTest, PersistentWaiterSubKeyMove) {
   }
 
   EXPECT_TRUE(waiter.IsLinked());
+  EXPECT_TRUE(waiter.is_persistent());
   ec.notifyAll();
   EXPECT_EQ(counter, 1u);
 
@@ -3081,27 +2890,8 @@ TEST_F(FiberTest, PersistentWaiterSubKeyMove) {
 
   ec.notifyAll();
   EXPECT_EQ(counter, 1u);
-}
 
-// Waiter re-use - persistent then one-shot on same Waiter object.
-TEST_F(FiberTest, PersistentWaiterReuse) {
-  EventCount ec;
-  unsigned counter{};
-  auto cb = [&counter] { ++counter; };
-  detail::Waiter waiter{cb};
-
-  // Phase 1: persistent subscription.
-  {
-    auto sub = ec.subscribe_persistent(&waiter);
-    ec.notifyAll();
-    EXPECT_EQ(counter, 1u);
-    EXPECT_TRUE(waiter.is_persistent());
-  }
-  // SubKey destroyed: persistent flag reset, waiter unlinked.
-  EXPECT_FALSE(waiter.is_persistent());
-  EXPECT_FALSE(waiter.IsLinked());
-
-  // Phase 2: one-shot subscription with the same waiter.
+  // Reuse the same waiter for a one-shot subscription.
   auto sub = ec.check_or_subscribe([&] { return false; }, &waiter);
   ASSERT_TRUE(sub.has_value());
   EXPECT_TRUE(waiter.IsLinked());
@@ -3112,36 +2902,6 @@ TEST_F(FiberTest, PersistentWaiterReuse) {
   EXPECT_FALSE(waiter.IsLinked());
   EXPECT_EQ(counter, 2u);
 }
-
-// (Debug only): Starvation guard - DCHECK fires when notify() hits a persistent
-// waiter with other waiters queued behind it.
-#ifndef NDEBUG
-TEST_F(FiberTest, PersistentWaiterStarvationDCheck) {
-  EXPECT_DEATH(
-      {
-        EventCount ec;
-        unsigned counter{};
-        auto cb = [&counter] { ++counter; };
-        detail::Waiter persistent_waiter{cb};
-
-        auto sub = ec.subscribe_persistent(&persistent_waiter);
-
-        // Add a second (one-shot) waiter behind the persistent one via a fiber.
-        // Launch::dispatch ensures the fiber runs immediately and parks on await().
-        bool wake{false};
-        Fiber fb(Launch::dispatch, "oneshot", [&] { ec.await([&] { return wake; }); });
-
-        // Now there are 2 waiters and the persistent one is at front. DCHECK should fire.
-        ec.notify();
-
-        // Cleanup (unreachable after DCHECK death).
-        wake = true;
-        ec.notifyAll();
-        fb.Join();
-      },
-      "causes starvation");
-}
-#endif
 
 #if defined(__linux__) || defined(__FreeBSD__)
 
@@ -3158,33 +2918,29 @@ static vector<unsigned> OnlineCpuList() {
   return online;
 }
 
-// Parameterized over backend kind ("epoll" / "uring"), mirroring the ProactorTest pattern above
-// but for tests that need a full Pool rather than a single ProactorThread.
-class ProactorPoolCpuTest : public testing::TestWithParam<string_view> {
+class ProactorPoolCpuTest : public testing::TestWithParam<ProactorBase::Kind> {
  protected:
-  static unique_ptr<Pool> NewPool(size_t pool_size) {
-    string_view backend = GetParam();
-    if (backend == "epoll") {
-      return unique_ptr<Pool>(Pool::Epoll(pool_size));
-    }
+  static vector<int> PinnedCpus(size_t pool_size, const string& tail_cpus) {
+    auto previous = absl::GetFlag(FLAGS_proactor_tail_cpus);
+    absl::Cleanup restore = [&] { absl::SetFlag(&FLAGS_proactor_tail_cpus, previous); };
+    absl::SetFlag(&FLAGS_proactor_tail_cpus, tail_cpus);
+
+    unique_ptr<Pool> pool;
 #ifdef __linux__
-    if (backend == "uring") {
-      return unique_ptr<Pool>(Pool::IOUring(kRingDepth, pool_size));
-    }
+    if (GetParam() == ProactorBase::IOURING)
+      pool.reset(Pool::IOUring(kRingDepth, pool_size));
+    else
 #endif
-    LOG(FATAL) << "Unknown backend: " << backend;
-    return nullptr;
+      pool.reset(Pool::Epoll(pool_size));
+    pool->Run();
+    vector<int> cpus(pool_size, -1);
+    pool->AwaitBrief([&](unsigned index, ProactorBase*) { cpus[index] = sched_getcpu(); });
+    pool->Stop();
+    return cpus;
   }
 };
 
-INSTANTIATE_TEST_SUITE_P(Engines, ProactorPoolCpuTest,
-                         testing::Values("epoll"
-#ifdef __linux__
-                                         ,
-                                         "uring"
-#endif
-                                         ),
-                         [](const auto& info) { return string(info.param); });
+INSTANTIATE_TEST_SUITE_P(Engines, ProactorPoolCpuTest, testing::ValuesIn(kBackends), BackendName);
 
 // Verifies that proactor_tail_cpus pins the listed cpu(s) to the highest thread indices,
 // and every other online cpu to the lower indices, in ascending order.
@@ -3194,76 +2950,17 @@ TEST_P(ProactorPoolCpuTest, TailCpus) {
     GTEST_SKIP() << "Needs at least 2 online cpus";
   }
 
-  // Mark the first online cpu as the tail cpu: it should end up pinned to the *last*
-  // thread index, with every other cpu shifted up to fill the lower indices in ascending order.
-  unsigned tail_cpu = online.front();
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, absl::StrCat(tail_cpu));
+  string tail = StrCat(online.front());
+  vector<unsigned> expected = online;
+  rotate(expected.begin(), expected.begin() + 1, expected.end());
+  EXPECT_THAT(PinnedCpus(online.size(), tail), ElementsAreArray(expected));
 
-  unique_ptr<Pool> pool = NewPool(online.size());
-  pool->Run();
-
-  vector<int> actual_cpu(online.size(), -1);
-  pool->AwaitBrief([&](unsigned index, ProactorBase*) { actual_cpu[index] = sched_getcpu(); });
-
-  for (unsigned i = 0; i + 1 < online.size(); ++i) {
-    EXPECT_EQ(int(online[i + 1]), actual_cpu[i]) << "thread " << i;
+  if (online.size() > 2) {
+    // The tail still lands on the last thread when the pool is smaller than the CPU set.
+    EXPECT_THAT(PinnedCpus(2, tail), ElementsAre(online[1], online[0]));
+    // More tail CPUs than threads: fall back to the default ascending spread.
+    EXPECT_THAT(PinnedCpus(2, absl::StrJoin(online, ",")), ElementsAre(online[0], online[1]));
   }
-  EXPECT_EQ(int(tail_cpu), actual_cpu[online.size() - 1]);
-
-  pool->Stop();
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, "");  // reset - flags are process-global.
-}
-
-// Verifies tail cpu placement when the pool is *smaller* than the online cpu count: the tail cpu
-// must still land on the last thread index, not just whatever a naive i % total_online_cpus
-// modulo would happen to pick (the bug this test guards against).
-TEST_P(ProactorPoolCpuTest, TailCpusSmallPool) {
-  vector<unsigned> online = OnlineCpuList();
-  if (online.size() < 3) {
-    GTEST_SKIP() << "Needs at least 3 online cpus";
-  }
-
-  unsigned tail_cpu = online.front();
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, absl::StrCat(tail_cpu));
-
-  constexpr unsigned kPoolSize = 2;  // deliberately smaller than online.size().
-  unique_ptr<Pool> pool = NewPool(kPoolSize);
-  pool->Run();
-
-  vector<int> actual_cpu(kPoolSize, -1);
-  pool->AwaitBrief([&](unsigned index, ProactorBase*) { actual_cpu[index] = sched_getcpu(); });
-
-  // non_tail_count = kPoolSize - 1 = 1: thread 0 gets the first non-tail cpu, thread 1 (the last
-  // index) gets the tail cpu.
-  EXPECT_EQ(int(online[1]), actual_cpu[0]);
-  EXPECT_EQ(int(tail_cpu), actual_cpu[1]);
-
-  pool->Stop();
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, "");  // reset - flags are process-global.
-}
-
-// Verifies that specifying more tail cpus than the pool has threads is non-fatal: the flag is
-// ignored (logged, not CHECK-failed) and pinning falls back to the default ascending spread.
-TEST_P(ProactorPoolCpuTest, TailCpusMismatchFallsBack) {
-  vector<unsigned> online = OnlineCpuList();
-  if (online.size() < 3) {
-    GTEST_SKIP() << "Needs at least 3 online cpus";
-  }
-
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, absl::StrJoin(online, ","));
-
-  unique_ptr<Pool> pool = NewPool(2);  // pool smaller than the tail cpu list.
-  pool->Run();
-
-  vector<int> actual_cpu(2, -1);
-  pool->AwaitBrief([&](unsigned index, ProactorBase*) { actual_cpu[index] = sched_getcpu(); });
-
-  for (unsigned i = 0; i < 2; ++i) {
-    EXPECT_EQ(int(online[i % online.size()]), actual_cpu[i]) << "thread " << i;
-  }
-
-  pool->Stop();
-  absl::SetFlag(&FLAGS_proactor_tail_cpus, "");  // reset - flags are process-global.
 }
 
 #endif  // defined(__linux__) || defined(__FreeBSD__)

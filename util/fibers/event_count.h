@@ -120,6 +120,8 @@ class EventCount {
   template <typename Mutex, typename Condition>
   bool await(std::unique_lock<Mutex>& lock, Condition condition);
 
+  // Like await(), but gives up once tp passes and returns timeout, without checking the condition
+  // again. time_point::max() waits forever.
   template <typename Condition>
   cv_status await_until(Condition condition, const std::chrono::steady_clock::time_point& tp);
 
