@@ -104,6 +104,11 @@ class ListenerInterface {
   // Does nothing if the listener is already paused. Supported only for TCP sockets bound to an
   // explicit (non-zero) port on Linux.
   //
+  // The kernel resets some of the socket options when it stops listening, for example TCP_MAXSEG
+  // and TCP_RTO_MIN_US. It is the responsibility of the caller to set them again on
+  // socket()->native_handle() before calling ResumeListening(). ConfigureServerSocket() is not
+  // called again.
+  //
   // Both functions must be called after the listener was added to AcceptServer.
   // They can be called from any thread and block the calling fiber.
   ABSL_MUST_USE_RESULT std::error_code PauseListening();

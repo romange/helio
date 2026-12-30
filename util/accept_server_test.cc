@@ -5,6 +5,7 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/strings/str_cat.h>
+#include <netinet/tcp.h>
 
 #include <boost/beast/http/dynamic_body.hpp>
 #include <boost/beast/http/string_body.hpp>
@@ -517,6 +518,32 @@ TEST_P(PauseListeningTest, PortTaken) {
 
   ASSERT_FALSE(listener_->ResumeListening());
   Ping(Connect());
+}
+
+// The options that are set on a paused socket apply to the connections accepted after resuming.
+TEST_P(PauseListeningTest, SetOptionsWhilePaused) {
+  as_->Run();
+
+  auto max_seg = [](FiberSocketBase* sock) {
+    int val = 0;
+    socklen_t len = sizeof(val);
+    EXPECT_EQ(0, getsockopt(sock->native_handle(), IPPROTO_TCP, TCP_MAXSEG, &val, &len));
+    return val;
+  };
+
+  const int kMaxSeg = 1024;
+  FiberSocketBase* before = Connect();
+  Ping(before);
+  EXPECT_GT(max_seg(before), kMaxSeg);
+
+  ASSERT_FALSE(listener_->PauseListening());
+  int fd = listener_->socket()->native_handle();
+  ASSERT_EQ(0, setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &kMaxSeg, sizeof(kMaxSeg)));
+  ASSERT_FALSE(listener_->ResumeListening());
+
+  FiberSocketBase* after = Connect();
+  Ping(after);
+  EXPECT_LE(max_seg(after), kMaxSeg);
 }
 
 TEST_P(PauseListeningTest, PortZero) {
