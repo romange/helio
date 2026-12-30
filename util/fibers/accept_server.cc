@@ -167,6 +167,8 @@ error_code AcceptServer::AddListener(const char* bind_addr, uint16_t port,
 
   listener->InitByAcceptServer(pool_, mr_);
   listener->sock_ = std::move(fs);
+  listener->backlog_ = backlog_;
+  listener->autobound_ = (port == 0);
   list_interface_.emplace_back(listener);
 
   return {};

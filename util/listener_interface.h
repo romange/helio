@@ -10,6 +10,7 @@
 
 #include "base/pmr/memory_resource.h"
 #include "util/fiber_socket_base.h"
+#include "util/fibers/synchronization.h"
 
 namespace util {
 
@@ -96,6 +97,22 @@ class ListenerInterface {
     pause_accepting_ = false;
   }
 
+  // Stops listening, so that new connections are refused by the kernel, unlike with
+  // pause_accepting(). The port stays bound and the accepted connections are not affected.
+  // Connections that wait in the kernel accept queue are reset.
+  // Can be called before AcceptServer::Run() to start the server with a paused listener.
+  // Does nothing if the listener is already paused. Supported only for TCP sockets bound to an
+  // explicit (non-zero) port on Linux.
+  //
+  // Both functions must be called after the listener was added to AcceptServer.
+  // They can be called from any thread and block the calling fiber.
+  ABSL_MUST_USE_RESULT std::error_code PauseListening();
+
+  // Listens again on the same address. Does nothing if the listener is not paused.
+  // Fails if another socket started listening on this port in the meantime, unless both sockets
+  // use SO_REUSEPORT. Upon failure the listener stays paused and the call can be retried.
+  ABSL_MUST_USE_RESULT std::error_code ResumeListening();
+
  protected:
   ProactorPool* pool() {
     return pool_;
@@ -123,6 +140,11 @@ class ListenerInterface {
   // Can be called from any thread. Blocks the calling fiber.
   void StopAccepting();
 
+#ifdef __linux__
+  std::error_code PauseListeningOnThread();
+  std::error_code ResumeListeningOnThread();
+#endif
+
   static ListenerConnMap* GetSafeTlsConnMap();
 
   static thread_local ListenerConnMap listener_map;
@@ -140,6 +162,16 @@ class ListenerInterface {
   ProactorPool* pool_ = nullptr;
   PMR_NS::memory_resource* mr_;
   bool pause_accepting_ = false;
+
+  // The fields below are accessed only from the proactor thread of sock_ once it is running.
+  bool listen_paused_ = false;
+  bool autobound_ = false;  // Set by AcceptServer when bound to port 0.
+
+  // Incremented on every pause. Tells the accept loop that Accept() was interrupted by a pause
+  // even if the listener has been resumed since then.
+  uint32_t pause_epoch_ = 0;
+  uint16_t backlog_ = 0;       // Set by AcceptServer.
+  fb2::CondVarAny listen_cv_;  // Wakes the accept loop upon resume or shutdown.
 
   // we want to prevent from migrations running in parallel to traversals using
   // the following rules:

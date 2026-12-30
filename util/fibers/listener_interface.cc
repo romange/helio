@@ -6,6 +6,7 @@
 
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 
 #include "base/cycle_clock.h"
 #include "base/logging.h"
@@ -99,7 +100,8 @@ void ListenerInterface::RunAcceptLoop() {
 
   if (!sock_->IsUDS()) {
     ep = sock_->LocalEndpoint();
-    VSOCK(0, *sock_) << "AcceptServer - listening on " << ep.address() << ":" << ep.port();
+    VSOCK(0, *sock_) << "AcceptServer - " << (listen_paused_ ? "paused" : "listening") << " on "
+                     << ep.address() << ":" << ep.port();
   }
 
   PreAcceptLoop(sock_->proactor());
@@ -117,10 +119,24 @@ void ListenerInterface::RunAcceptLoop() {
       ThisFiber::Yield();
     }
 
+    Await(listen_cv_, [this] { return !listen_paused_ || !sock_->IsOpen(); });
+    if (!sock_->IsOpen()) {
+      VLOG(1) << "Stopped, breaking RunAcceptLoop()";
+      break;
+    }
+
+    const uint32_t epoch = pause_epoch_;
     FiberSocketBase::AcceptResult res = sock_->Accept();
     if (!res.has_value()) {
       FiberSocketBase::error_code ec = res.error();
-      if (ec != errc::connection_aborted) {
+      // Pausing interrupts Accept() (POLLHUP -> connection_aborted on io_uring, EINVAL on epoll),
+      // and unlike shutdown it must keep existing connections running.
+      const bool pause_interrupted =
+          epoch != pause_epoch_ && (ec == errc::connection_aborted || ec == errc::invalid_argument);
+      if (pause_interrupted && sock_->IsOpen())
+        continue;
+
+      if (ec != errc::connection_aborted && !pause_interrupted) {
         LOG(WARNING) << "Error calling accept " << ec << "/" << ec.message();
       }
       VLOG(1) << "Breaking RunAcceptLoop()";
@@ -417,13 +433,74 @@ void ListenerInterface::Migrate(Connection* conn, fb2::ProactorBase* dest) {
 
 void ListenerInterface::StopAccepting() {
   ProactorBase* proactor = socket()->proactor();
-  proactor->Dispatch([sock = socket()] {
-    if (sock->IsOpen()) {
-      auto ec = sock->Shutdown(SHUT_RDWR);
-      LOG_IF(WARNING, ec) << "Error shutting down a socket " << ec.message();
+  proactor->Dispatch([this] {
+    if (sock_->IsOpen()) {
+      auto ec = sock_->Shutdown(SHUT_RDWR);
+
+      // A paused socket is not connected, so the system call fails, but the socket is still
+      // marked as shut down.
+      LOG_IF(WARNING, ec && !listen_paused_) << "Error shutting down a socket " << ec.message();
+      listen_cv_.notify_one();
     }
   });
 }
+
+error_code ListenerInterface::PauseListening() {
+  CHECK(sock_);
+#ifdef __linux__
+  return sock_->proactor()->AwaitBrief([this] { return PauseListeningOnThread(); });
+#else
+  return make_error_code(errc::operation_not_supported);
+#endif
+}
+
+error_code ListenerInterface::ResumeListening() {
+  CHECK(sock_);
+#ifdef __linux__
+  return sock_->proactor()->AwaitBrief([this] { return ResumeListeningOnThread(); });
+#else
+  return make_error_code(errc::operation_not_supported);
+#endif
+}
+
+#ifdef __linux__
+error_code ListenerInterface::PauseListeningOnThread() {
+  if (!sock_->IsOpen())
+    return make_error_code(errc::bad_file_descriptor);
+  if (sock_->IsUDS() || autobound_)
+    return make_error_code(errc::operation_not_supported);
+  if (listen_paused_)
+    return {};
+
+  // We do not use sock_->Shutdown() because it marks the socket as shut down for good.
+  if (::shutdown(sock_->native_handle(), SHUT_RDWR) < 0)
+    return error_code{errno, system_category()};
+
+  listen_paused_ = true;
+  ++pause_epoch_;
+  VSOCK(0, *sock_) << "Paused listening on port " << sock_->LocalEndpoint().port();
+  return {};
+}
+
+error_code ListenerInterface::ResumeListeningOnThread() {
+  if (!sock_->IsOpen())
+    return make_error_code(errc::bad_file_descriptor);
+  if (sock_->IsUDS() || autobound_)
+    return make_error_code(errc::operation_not_supported);
+  if (!listen_paused_)
+    return {};
+
+  // We do not use sock_->Listen() because it closes the socket upon failure and
+  // registers it with the proactor for the second time.
+  if (::listen(sock_->native_handle(), backlog_) < 0)
+    return error_code{errno, system_category()};
+
+  listen_paused_ = false;
+  VSOCK(0, *sock_) << "Resumed listening on port " << sock_->LocalEndpoint().port();
+  listen_cv_.notify_one();
+  return {};
+}
+#endif
 
 void ListenerInterface::SetMaxClients(uint32_t max_clients) {
   max_clients_ = max_clients;
