@@ -3,6 +3,10 @@
 //
 #include "util/accept_server.h"
 
+#include <absl/cleanup/cleanup.h>
+#include <absl/strings/str_cat.h>
+#include <netinet/tcp.h>
+
 #include <boost/beast/http/dynamic_body.hpp>
 #include <boost/beast/http/string_body.hpp>
 #include <boost/beast/http/write.hpp>
@@ -357,5 +361,211 @@ TEST_P(AcceptServerTest, BusyPort) {
   auto ec = as.AddListener(UseIPv6() ? "::1" : "127.0.0.1", kPort, new TestListener());
   ASSERT_TRUE(ec);
 }
+
+#ifdef __linux__
+
+// Runs with both proactor types because they wake a pending Accept() differently.
+class PauseListeningTest : public testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    pp_.reset(GetParam() ? Pool::IOUring(16, 2) : Pool::Epoll(2));
+    pp_->Run();
+    as_.reset(new AcceptServer{pp_.get(), false});
+    listener_ = new TestListener();
+
+    uint16_t port = 0;
+    pp_->at(0)->Await([&port] { PickFreePortOnThread(&port); });
+    ASSERT_NE(0, port);
+
+    error_code ec = as_->AddListener("127.0.0.1", port, listener_);
+    ASSERT_FALSE(ec) << ec.message();
+    ep_ = listener_->socket()->LocalEndpoint();
+  }
+
+  void TearDown() override {
+    // Hangs if a paused listener is not woken up by the shutdown.
+    as_->Stop(true);
+    pp_->at(0)->Await([this] {
+      for (auto& sock : socks_)
+        std::ignore = sock->Close();
+    });
+    as_.reset();
+    pp_->Stop();
+  }
+
+  static void PickFreePortOnThread(uint16_t* port) {
+    unique_ptr<FiberSocketBase> probe{ProactorBase::me()->CreateSocket()};
+    ASSERT_FALSE(probe->Create());
+    FiberSocketBase::endpoint_type any{boost::asio::ip::make_address("127.0.0.1"), 0};
+    ASSERT_FALSE(probe->Bind(any.data(), any.size()));
+    *port = probe->LocalEndpoint().port();
+    ASSERT_FALSE(probe->Close());
+  }
+
+  // Returns null if the connection was refused.
+  FiberSocketBase* Connect() {
+    return pp_->at(0)->Await([this] { return ConnectOnThread(); });
+  }
+
+  FiberSocketBase* ConnectOnThread() {
+    unique_ptr<FiberSocketBase> sock{ProactorBase::me()->CreateSocket()};
+    if (error_code ec = sock->Connect(ep_); ec) {
+      // EpollSocket reports any asynchronous connect failure as connection_aborted.
+      EXPECT_EQ(ec, GetParam() ? errc::connection_refused : errc::connection_aborted);
+      std::ignore = sock->Close();
+      return nullptr;
+    }
+    sock->set_timeout(5000);
+    return socks_.emplace_back(std::move(sock)).get();
+  }
+
+  void Ping(FiberSocketBase* sock) {
+    pp_->at(0)->Await([sock] { PingOnThread(sock); });
+  }
+
+  static void PingOnThread(FiberSocketBase* sock) {
+    ASSERT_TRUE(sock);
+    uint8_t buf[4];
+    ASSERT_FALSE(sock->Write(io::Buffer("ping")));
+    auto res = sock->Read(io::MutableBytes(buf));
+    ASSERT_TRUE(res) << res.error().message();
+    ASSERT_EQ(4u, *res);
+  }
+
+  unique_ptr<FiberSocketBase> ListenOnSamePort() {
+    unique_ptr<FiberSocketBase> other;
+    pp_->at(0)->Await([this, &other] { ListenOnSamePortOnThread(&other); });
+    return other;
+  }
+
+  void ListenOnSamePortOnThread(unique_ptr<FiberSocketBase>* out) {
+    // SO_REUSEADDR allows another socket to bind to the port as long as nobody listens on it.
+    unique_ptr<FiberSocketBase> other{ProactorBase::me()->CreateSocket()};
+    ASSERT_FALSE(other->Create());
+    const int val = 1;
+    ASSERT_EQ(0, setsockopt(other->native_handle(), SOL_SOCKET, SO_REUSEADDR, &val, sizeof(val)));
+    ASSERT_FALSE(other->Bind(ep_.data(), ep_.size()));
+    ASSERT_FALSE(other->Listen(1));
+    *out = std::move(other);
+  }
+
+  void CloseSocket(unique_ptr<FiberSocketBase> sock) {
+    pp_->at(0)->Await([&sock] { std::ignore = sock->Close(); });
+  }
+
+  unique_ptr<ProactorPool> pp_;
+  unique_ptr<AcceptServer> as_;
+  TestListener* listener_ = nullptr;
+  FiberSocketBase::endpoint_type ep_;
+  vector<unique_ptr<FiberSocketBase>> socks_;
+};
+
+INSTANTIATE_TEST_SUITE_P(Proactors, PauseListeningTest, testing::Values(false, true),
+                         [](const auto& info) { return info.param ? "Uring" : "Epoll"; });
+
+TEST_P(PauseListeningTest, PauseResume) {
+  as_->Run();
+
+  FiberSocketBase* first = Connect();
+  Ping(first);
+
+  for (unsigned i = 0; i < 5; ++i) {
+    ASSERT_FALSE(listener_->PauseListening());
+    ASSERT_FALSE(listener_->PauseListening());  // no-op
+    EXPECT_EQ(nullptr, Connect());
+    Ping(first);
+
+    ASSERT_FALSE(listener_->ResumeListening());
+    ASSERT_FALSE(listener_->ResumeListening());  // no-op
+    EXPECT_EQ(ep_, listener_->socket()->LocalEndpoint());
+    Ping(Connect());
+  }
+
+  // The accept loop may observe the interruption only after the listener has been resumed.
+  for (unsigned i = 0; i < 100; ++i) {
+    ASSERT_FALSE(listener_->PauseListening());
+    ASSERT_FALSE(listener_->ResumeListening());
+  }
+  Ping(Connect());
+  Ping(first);
+
+  // Shut down while paused and with open connections.
+  ASSERT_FALSE(listener_->PauseListening());
+}
+
+TEST_P(PauseListeningTest, StartPaused) {
+  ASSERT_FALSE(listener_->PauseListening());
+  as_->Run();
+
+  EXPECT_EQ(nullptr, Connect());
+  ASSERT_FALSE(listener_->ResumeListening());
+  Ping(Connect());
+}
+
+TEST_P(PauseListeningTest, StopWithoutResume) {
+  ASSERT_FALSE(listener_->PauseListening());
+  as_->Run();
+}
+
+TEST_P(PauseListeningTest, PortTaken) {
+  as_->Run();
+  ASSERT_FALSE(listener_->PauseListening());
+
+  unique_ptr<FiberSocketBase> other = ListenOnSamePort();
+  ASSERT_TRUE(other);
+  EXPECT_EQ(listener_->ResumeListening(), errc::address_in_use);
+  CloseSocket(std::move(other));
+
+  ASSERT_FALSE(listener_->ResumeListening());
+  Ping(Connect());
+}
+
+// The options that are set on a paused socket apply to the connections accepted after resuming.
+TEST_P(PauseListeningTest, SetOptionsWhilePaused) {
+  as_->Run();
+
+  auto max_seg = [](FiberSocketBase* sock) {
+    int val = 0;
+    socklen_t len = sizeof(val);
+    EXPECT_EQ(0, getsockopt(sock->native_handle(), IPPROTO_TCP, TCP_MAXSEG, &val, &len));
+    return val;
+  };
+
+  const int kMaxSeg = 1024;
+  FiberSocketBase* before = Connect();
+  Ping(before);
+  EXPECT_GT(max_seg(before), kMaxSeg);
+
+  ASSERT_FALSE(listener_->PauseListening());
+  int fd = listener_->socket()->native_handle();
+  ASSERT_EQ(0, setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &kMaxSeg, sizeof(kMaxSeg)));
+  ASSERT_FALSE(listener_->ResumeListening());
+
+  FiberSocketBase* after = Connect();
+  Ping(after);
+  EXPECT_LE(max_seg(after), kMaxSeg);
+}
+
+TEST_P(PauseListeningTest, PortZero) {
+  auto* listener = new TestListener;
+  ASSERT_FALSE(as_->AddListener("127.0.0.1", 0, listener));
+  as_->Run();
+  EXPECT_EQ(listener->PauseListening(), errc::operation_not_supported);
+  EXPECT_EQ(listener->ResumeListening(), errc::operation_not_supported);
+}
+
+TEST_P(PauseListeningTest, UDS) {
+  const string path = absl::StrCat(testing::TempDir(), "/pause_listening_", getpid(), ".sock");
+  unlink(path.c_str());
+  absl::Cleanup remove_sock = [&path] { unlink(path.c_str()); };
+
+  auto* listener = new TestListener;
+  ASSERT_FALSE(as_->AddUDSListener(path.c_str(), 0700, listener));
+  as_->Run();
+  EXPECT_EQ(listener->PauseListening(), errc::operation_not_supported);
+  EXPECT_EQ(listener->ResumeListening(), errc::operation_not_supported);
+}
+
+#endif  // __linux__
 
 }  // namespace util
