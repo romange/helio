@@ -57,6 +57,11 @@ std::vector<std::pair<std::string, std::string>> ContainerCredsHeaders(std::stri
 //   4. Container creds:   AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or _FULL_URI
 //   5. EC2 IMDSv2:        http://169.254.169.254/
 //
+// Init() uses the first provider that succeeds. Container creds that are configured but rejected
+// (unreadable token file, or a token that must not be sent over plain HTTP) fall through to IMDS
+// like any other failure, so on EC2/EKS Init() may succeed with the node's instance role. Set
+// AWS_EC2_METADATA_DISABLED=true to prevent that.
+//
 // Sign() computes AWS Signature Version 4 on every call.
 // RefreshToken() re-fetches from whichever source originally succeeded.
 // Thread-safe: SpinLock guards credential and refresh-source state.
