@@ -5,7 +5,7 @@ import os
 import subprocess
 import threading
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 import pytest
 
@@ -76,6 +76,7 @@ def test_put_get_object_minio(minio):
         f"--bucket={minio['bucket']}",
         f"--key={key}",
         f"--upload_size={upload_size}",
+        "--tags=team=storage,path=a/b c=d",  # verifies that the server accepts signed tags.
         env=minio["env"],
     )
     assert result.returncode == 0, f"put-object failed:\n{result.stderr}"
@@ -329,7 +330,9 @@ def expired_token_s3_endpoint():
         thread.join(timeout=5)
 
 
-def _put_object_against(endpoint: str, *extra_args: str) -> subprocess.CompletedProcess:
+def _put_object_against(
+    endpoint: str, *extra_args: str, session_token: str | None = None
+) -> subprocess.CompletedProcess:
     binary = _find_s3_demo()
     if not binary:
         pytest.skip("s3_demo binary not found")
@@ -339,6 +342,8 @@ def _put_object_against(endpoint: str, *extra_args: str) -> subprocess.Completed
         "AWS_SECRET_ACCESS_KEY": "fake",
         "AWS_DEFAULT_REGION": "us-east-1",
     })
+    if session_token:
+        env["AWS_SESSION_TOKEN"] = session_token
     return _run(
         binary,
         "--cmd=put-object",
@@ -427,6 +432,134 @@ def test_expired_token_refresh_retry(expired_token_s3_endpoint):
     assert "put-object done; bytes=" in result.stderr, (
         f"expected successful retry after refresh, got:\n{result.stderr}"
     )
+
+
+@pytest.fixture()
+def recording_s3_endpoint():
+    """Fake S3 that accepts uploads and records (method, path, headers) of each request."""
+    requests = []
+
+    base = _make_failing_upload_handler(end_of_stream=True)
+    base.put_count = 1  # Skip the simulated connection drop on the first PUT.
+
+    class Handler(base):
+        def parse_request(self):
+            ok = super().parse_request()
+            if ok:
+                requests.append((self.command, self.path, self.headers))
+            return ok
+
+    server, thread, url = _start_fake_s3(Handler)
+    try:
+        yield url, requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_put_object_tags(recording_s3_endpoint):
+    """Tags are sent, signed, only with CreateMultipartUpload."""
+    url, requests = recording_s3_endpoint
+    result = _put_object_against(url, "--tags=team=storage,path=a/b c=d")
+
+    assert "put-object done; bytes=" in result.stderr, result.stderr
+    assert [method for method, _, _ in requests] == ["POST", "PUT", "POST"]
+    _, path, headers = requests[0]
+    assert path.endswith("?uploads")
+    assert headers["x-amz-tagging"] == "team=storage&path=a%2Fb%20c%3Dd"
+    assert "x-amz-tagging" in headers["Authorization"]
+    for _, _, headers in requests[1:]:
+        assert "x-amz-tagging" not in headers
+
+
+def test_put_object_without_tags(recording_s3_endpoint):
+    url, requests = recording_s3_endpoint
+    result = _put_object_against(url)
+
+    assert "put-object done; bytes=" in result.stderr, result.stderr
+    assert requests
+    assert all("x-amz-tagging" not in headers for _, _, headers in requests)
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ",".join(f"key{i}=v" for i in range(10)),
+        f"{'k' * 128}={'v' * 256}",
+        "k=1,K=2",  # keys are case sensitive.
+        "empty=",
+    ],
+    ids=["max-count", "max-length", "case-sensitive", "empty-value"],
+)
+def test_put_object_tags_within_limits(recording_s3_endpoint, tags):
+    url, requests = recording_s3_endpoint
+    result = _put_object_against(url, f"--tags={tags}")
+
+    assert "put-object done; bytes=" in result.stderr, result.stderr
+    expected = [tuple(tag.split("=")) for tag in tags.split(",")]
+    assert parse_qsl(requests[0][2]["x-amz-tagging"], keep_blank_values=True) == expected
+
+
+@pytest.mark.parametrize(
+    "tags, reason",
+    [
+        (",".join(f"key{i}=v" for i in range(11)), "too many object tags"),
+        (f"{'k' * 129}=v", "key is longer"),
+        (f"k={'v' * 257}", "value is longer"),
+        ("=v", "empty key"),
+        ("aws:foo=v", "prefix is reserved"),
+        ("dup=1,dup=2", "duplicate key"),
+        # Each tag is within the limits, but escaping makes the header too long.
+        (",".join(f"{i}{'/' * 127}={'/' * 256}" for i in range(10)), "tags are too long"),
+    ],
+    ids=["count", "key", "value", "empty-key", "reserved", "duplicate", "encoded-size"],
+)
+def test_put_object_invalid_tags(recording_s3_endpoint, tags, reason):
+    """Invalid tags fail the upload before anything is sent."""
+    url, requests = recording_s3_endpoint
+    result = _put_object_against(url, f"--tags={tags}")
+
+    assert reason in result.stderr, result.stderr
+    assert "failed to open s3 write file: Invalid argument" in result.stderr, result.stderr
+    assert not requests
+
+
+def test_put_object_tags_header_limit(recording_s3_endpoint):
+    """The 8KB limit applies to all the signed headers of the request, not only to the tags."""
+    url, requests = recording_s3_endpoint
+
+    def make_tags(last_value_len: int) -> str:
+        # '/' takes 3 bytes when encoded.
+        lens = [256] * 6 + [last_value_len]
+        return ",".join(f"{i}{'/' * 127}={'/' * n}" for i, n in enumerate(lens))
+
+    # The tags take 8063 bytes: below the limit on their own, above it with the other headers.
+    result = _put_object_against(url, f"--tags={make_tags(256)}")
+    assert "tags are too long: 8063 bytes" in result.stderr, result.stderr
+    assert "failed to open s3 write file: Invalid argument" in result.stderr, result.stderr
+    assert not requests
+
+    tags = f"--tags={make_tags(100)}"
+    result = _put_object_against(url, tags)
+    assert "put-object done; bytes=" in result.stderr, result.stderr
+    size = sum(len(f"{name}: {value}\r\n") for name, value in requests[0][2].items())
+    assert 7900 < size <= 8192
+
+    # The same tags do not fit together with a session token.
+    requests.clear()
+    result = _put_object_against(url, tags, session_token="t" * 1000)
+    assert "tags are too long: 7595 bytes" in result.stderr, result.stderr
+    assert not requests
+
+
+def test_put_object_malformed_tags(recording_s3_endpoint):
+    """s3_demo rejects tags without '=' instead of sending them with an empty value."""
+    url, requests = recording_s3_endpoint
+    result = _put_object_against(url, "--tags=team=storage,retention")
+
+    assert "malformed tag 'retention'" in result.stderr, result.stderr
+    assert not requests
 
 
 def test_list_objects_cursor_pagination(minio):

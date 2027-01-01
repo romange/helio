@@ -14,6 +14,7 @@
 #include <absl/time/time.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <boost/asio/buffer.hpp>
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/empty_body.hpp>
@@ -465,6 +466,57 @@ error_code WriteFile::Abort() {
   return send_res.client_handle->Recv(&resp);
 }
 
+// Encodes tags as URL query parameters ("k1=v1&k2=v2"), the format of the x-amz-tagging header.
+// Returns errc::invalid_argument if the tags violate the limits documented in WriteFileOptions.
+io::Result<string> EncodeObjectTags(const ObjectTags& tags) {
+  constexpr size_t kMaxTags = 10;
+  constexpr size_t kMaxKeyLen = 128;
+  constexpr size_t kMaxValueLen = 256;
+
+  if (tags.size() > kMaxTags) {
+    LOG(ERROR) << "aws: too many object tags: " << tags.size() << ", the limit is " << kMaxTags;
+    return UnexpectedError(errc::invalid_argument);
+  }
+
+  string res;
+  for (size_t i = 0; i < tags.size(); ++i) {
+    const auto& [key, value] = tags[i];
+    const char* reason = nullptr;
+    if (key.empty()) {
+      reason = "empty key";
+    } else if (absl::StartsWithIgnoreCase(key, "aws:")) {
+      reason = "the aws: prefix is reserved";
+    } else if (key.size() > kMaxKeyLen) {
+      reason = "key is longer than 128 characters";
+    } else if (value.size() > kMaxValueLen) {
+      reason = "value is longer than 256 characters";
+    } else if (any_of(tags.begin(), tags.begin() + i,
+                      [&key = key](const auto& tag) { return tag.first == key; })) {
+      reason = "duplicate key";
+    }
+    if (reason) {
+      LOG(ERROR) << "aws: invalid object tag '" << absl::CEscape(key) << "': " << reason;
+      return UnexpectedError(errc::invalid_argument);
+    }
+
+    if (i > 0)
+      res.push_back('&');
+    strings::AppendUrlEncoded(key, &res);
+    res.push_back('=');
+    strings::AppendUrlEncoded(value, &res);
+  }
+
+  return res;
+}
+
+// Returns the size of the request headers as they are sent: "name: value\r\n" for each field.
+size_t HeadersSize(const detail::HttpRequestBase& req) {
+  size_t res = 0;
+  for (const auto& field : req.GetHeaders())
+    res += field.name_string().size() + field.value().size() + 4;
+  return res;
+}
+
 }  // namespace
 
 error_code ValidateCompleteMultipartUpload(string_view xml) {
@@ -598,6 +650,10 @@ error_code S3Storage::List(string_view bucket, string_view prefix, bool recursiv
 io::Result<io::WriteFile*> OpenWriteFile(const std::string& bucket, const std::string& key,
                                          const WriteFileOptions& opts) {
   DCHECK(opts.creds_provider);
+  auto tagging = EncodeObjectTags(opts.tags);
+  if (!tagging)
+    return nonstd::make_unexpected(tagging.error());
+
   BucketAddressing addressing = ResolveBucketAddressing(opts.creds_provider, bucket);
   auto pool =
       CreatePool(addressing.endpoint, opts.ssl_cntx, fb2::ProactorBase::me(),
@@ -608,8 +664,24 @@ io::Result<io::WriteFile*> OpenWriteFile(const std::string& bucket, const std::s
   absl::StrAppend(&url, "?uploads");
   detail::EmptyRequestImpl req(h2::verb::post, url);
   req.SetHeader(h2::field::host, addressing.endpoint);
+  if (!tagging->empty()) {
+    req.SetHeader("x-amz-tagging", *tagging);
+
+    // Send() does it too, but the size check below needs the session token that will be sent.
+    if (auto refreshed = opts.creds_provider->RefreshIfExpiring(); !refreshed)
+      return nonstd::make_unexpected(refreshed.error());
+  }
   req.Finalize();
   opts.creds_provider->Sign(&req);
+
+  // S3 limits all the request headers together to 8KB. Valid tags can exceed it, because escaping
+  // triples the size of special characters and a session token may take a large part of the limit.
+  constexpr size_t kMaxHeadersSize = 8192;
+  if (size_t size = HeadersSize(req); !tagging->empty() && size > kMaxHeadersSize) {
+    LOG(ERROR) << "aws: object tags are too long: " << tagging->size() << " bytes when encoded, "
+               << size << " bytes with the other request headers, the limit is " << kMaxHeadersSize;
+    return UnexpectedError(errc::invalid_argument);
+  }
 
   RobustSender sender(pool.get(), opts.creds_provider);
   RobustSender::SenderResult send_res;
