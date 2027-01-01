@@ -2,6 +2,7 @@
 // See LICENSE for licensing terms.
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/strings/str_split.h>
 
 #include "base/flags.h"
 #include "base/init.h"
@@ -33,6 +34,8 @@ ABSL_FLAG(bool, epoll, false, "Whether to use epoll instead of io_uring");
 ABSL_FLAG(unsigned, connect_ms, 2000, "AWS connection timeout in milliseconds");
 ABSL_FLAG(unsigned, list_max_results, 1000, "Max keys per List page");
 ABSL_FLAG(uint64_t, max_pacing_rate, 0, "Upload socket pacing rate in bytes/sec, 0 = unlimited");
+ABSL_FLAG(std::string, tags, "",
+          "Object tags for put-object, formatted as key1=value1,key2=value2");
 
 bool InitAws(util::cloud::aws::AwsCredsProvider* creds, SSL_CTX** ssl_ctx) {
   std::error_code ec = creds->Init(absl::GetFlag(FLAGS_connect_ms));
@@ -154,6 +157,14 @@ void PutObject(const std::string& bucket, const std::string& key) {
   opts.creds_provider = &creds_provider;
   opts.ssl_cntx = ssl_ctx;
   opts.max_pacing_rate = absl::GetFlag(FLAGS_max_pacing_rate);
+  const std::string tags = absl::GetFlag(FLAGS_tags);
+  for (std::string_view tag : absl::StrSplit(tags, ',', absl::SkipEmpty())) {
+    if (tag.find('=') == std::string_view::npos) {
+      LOG(ERROR) << "malformed tag '" << tag << "', expected key=value";
+      return;
+    }
+    opts.tags.push_back(absl::StrSplit(tag, absl::MaxSplits('=', 1)));
+  }
   auto res = util::cloud::aws::OpenWriteFile(bucket, key, opts);
   if (!res) {
     LOG(ERROR) << "failed to open s3 write file: " << res.error().message();

@@ -6,8 +6,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include "absl/base/attributes.h"
 #include "io/file.h"
@@ -70,6 +73,9 @@ struct ReadFileOptions {
   SSL_CTX* ssl_cntx = nullptr;
 };
 
+// S3 object tags as (key, value) pairs, both unencoded.
+using ObjectTags = std::vector<std::pair<std::string, std::string>>;
+
 struct WriteFileOptions {
   AwsCredsProvider* creds_provider = nullptr;
   SSL_CTX* ssl_cntx = nullptr;
@@ -83,6 +89,14 @@ struct WriteFileOptions {
   // Max egress rate in bytes/sec for each upload connection, enforced via socket pacing.
   // Parts are sent as single large PUTs; without pacing they leave at line rate. 0 = unlimited.
   uint64_t max_pacing_rate = 0;
+
+  // Tags attached to the object when the upload is created. OpenWriteFile fails with
+  // errc::invalid_argument if they violate the S3 limits: at most 10 tags, unique non-empty keys
+  // of up to 128 characters without the reserved "aws:" prefix, values of up to 256 characters, and
+  // 8KB for all the request headers together, including the URL-encoded tags and the session token.
+  // Tags are assumed to be ASCII; the character set is not checked and is left to the server.
+  // Non-empty tags require the s3:PutObjectTagging permission in addition to s3:PutObject.
+  ObjectTags tags;
 };
 
 // Validates the body of a CompleteMultipartUpload response. S3 may reply with 200 OK and
