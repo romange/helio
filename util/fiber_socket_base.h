@@ -121,6 +121,8 @@ class FiberSocketBase : public io::Sink,
   //! CancelOnErrorCb() (epoll ends it at the final call), so call CancelOnErrorCb() before
   //! registering again. The two calls may reach different copies of the callback, so it must
   //! not rely on state kept between calls.
+  //! If the half-close, error or hangup happened before the registration, the callback is still
+  //! called for it, but only later from the event loop, never from inside RegisterOnErrorCb().
   virtual void RegisterOnErrorCb(std::function<void(uint32_t)> cb) = 0;
 
   //! Cancels a callback that was registered with RegisterOnErrorCb. Must be reentrant.

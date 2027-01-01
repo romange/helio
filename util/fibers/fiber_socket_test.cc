@@ -87,6 +87,10 @@ class FiberSocketTest : public testing::TestWithParam<TestParams> {
 
   void LaunchAcceptFiber(bool register_error_cb);
 
+  // Registers the error callback that records its calls in conn_sock_err_mask_ and
+  // conn_sock_err_count_. Runs on the proactor thread.
+  void RegisterErrorCb();
+
   static void SetUpTestCase() {
     testing::FLAGS_gtest_death_test_style = "threadsafe";
   }
@@ -197,17 +201,20 @@ void FiberSocketTest::LaunchAcceptFiber(bool register_error_cb) {
       FiberSocketBase* sock = *accept_res;
       conn_socket_.reset(sock);
       conn_socket_->SetProactor(proactor_.get());
-      if (register_error_cb) {
-        conn_socket_->RegisterOnErrorCb([this](uint32_t mask) {
-          LOG(INFO) << "Error mask: " << mask;
-          conn_sock_err_mask_ |= mask;
-          conn_sock_err_count_.fetch_add(1, std::memory_order_relaxed);
-          error_cb_called_.Notify();
-        });
-      }
+      if (register_error_cb)
+        RegisterErrorCb();
     } else {
       accept_ec_ = accept_res.error();
     }
+  });
+}
+
+void FiberSocketTest::RegisterErrorCb() {
+  conn_socket_->RegisterOnErrorCb([this](uint32_t mask) {
+    LOG(INFO) << "Error mask: " << mask;
+    conn_sock_err_mask_ |= mask;
+    conn_sock_err_count_.fetch_add(1, std::memory_order_relaxed);
+    error_cb_called_.Notify();
   });
 }
 
@@ -459,6 +466,86 @@ TEST_P(FiberSocketTest, PollReadHalfCloseStaysArmed) {
   EXPECT_TRUE(conn_sock_err_mask_ & POLLRDHUP) << "mask=" << conn_sock_err_mask_;
 #endif
   EXPECT_TRUE(conn_sock_err_mask_ & (POLLHUP | POLLERR)) << "mask=" << conn_sock_err_mask_;
+}
+
+// The peer disconnects while no error callback is registered. A callback that is registered later
+// must still be called, once per registration and never from inside RegisterOnErrorCb().
+TEST_P(FiberSocketTest, RegisterErrorCbAfterDisconnect) {
+  unique_ptr<FiberSocketBase> sock(proactor_->CreateSocket());
+  proactor_->Await([&] { EXPECT_FALSE(sock->Connect(listen_ep_)); });
+  accept_fb_.Join();
+  ASSERT_FALSE(accept_ec_);
+
+  constexpr uint32_t kReadHangup = EpollProactor::kReadHangup;
+  constexpr uint32_t kHangupMask = kReadHangup | POLLHUP | POLLERR;
+
+  // Replaces the callback of conn_socket_ and returns the mask that the new one gets.
+  auto reregister = [&] {
+    proactor_->Await([&] {
+      conn_socket_->CancelOnErrorCb();
+      error_cb_called_.Reset();
+      conn_sock_err_mask_ = 0;
+      conn_sock_err_count_ = 0;
+      RegisterErrorCb();
+      EXPECT_EQ(0u, conn_sock_err_count_.load()) << "called from inside RegisterOnErrorCb";
+    });
+    EXPECT_TRUE(error_cb_called_.WaitFor(1s)) << "error callback did not fire";
+
+    // Gives a wrong second call the time to arrive.
+    proactor_->Await([] { ThisFiber::SleepFor(20ms); });
+    EXPECT_EQ(1u, conn_sock_err_count_.load());
+    return conn_sock_err_mask_.load();
+  };
+
+  // The sleeps let the event loop process the disconnect before the registration.
+  proactor_->Await([&] {
+    conn_socket_->CancelOnErrorCb();
+    EXPECT_FALSE(sock->Shutdown(SHUT_WR));
+    ThisFiber::SleepFor(10ms);
+  });
+  EXPECT_EQ(kReadHangup, reregister() & kHangupMask);
+
+  // A new registration does not depend on what an earlier callback was told.
+  EXPECT_EQ(kReadHangup, reregister() & kHangupMask);
+
+  proactor_->Await([&] {
+    conn_socket_->CancelOnErrorCb();
+
+    // Closing with a zero linger timeout sends a reset.
+    struct linger ling;
+    ling.l_onoff = 1;
+    ling.l_linger = 0;
+    CHECK_EQ(0, setsockopt(sock->native_handle(), SOL_SOCKET, SO_LINGER, &ling, sizeof(ling)));
+    std::ignore = sock->Close();
+    ThisFiber::SleepFor(10ms);
+  });
+  EXPECT_TRUE(reregister() & (POLLHUP | POLLERR)) << conn_sock_err_mask_;
+}
+
+// The disconnect is reported after RegisterOnErrorCb() returns, so the callback can be cancelled or
+// the socket closed before that.
+TEST_P(FiberSocketTest, CancelErrorCbAfterDisconnect) {
+  unique_ptr<FiberSocketBase> sock(proactor_->CreateSocket());
+  proactor_->Await([&] { EXPECT_FALSE(sock->Connect(listen_ep_)); });
+  accept_fb_.Join();
+  ASSERT_FALSE(accept_ec_);
+
+  proactor_->Await([&] {
+    conn_socket_->CancelOnErrorCb();
+    std::ignore = sock->Close();
+    ThisFiber::SleepFor(10ms);
+
+    RegisterErrorCb();
+    conn_socket_->CancelOnErrorCb();
+    ThisFiber::SleepFor(20ms);
+    EXPECT_EQ(0u, conn_sock_err_count_.load()) << "called after CancelOnErrorCb";
+
+    RegisterErrorCb();
+    EXPECT_FALSE(conn_socket_->Close());
+    conn_socket_.reset();
+    ThisFiber::SleepFor(20ms);
+    EXPECT_EQ(0u, conn_sock_err_count_.load()) << "called after Close";
+  });
 }
 
 // Regression test for uring stale callback-slot cancellation: after socket A's

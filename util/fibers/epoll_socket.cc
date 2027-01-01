@@ -172,7 +172,7 @@ auto EpollSocket::Close() -> error_code {
     posix_err_wrap(::close(fd), &ec);
     fd_ = -1;
     arm_index_ = -1;
-    read_eof_ = write_eof_ = 0;
+    read_eof_ = write_eof_ = hangup_seen_ = 0;
 
     // Cleanup pending requests
     if (async_write_pending_) {
@@ -266,7 +266,7 @@ error_code EpollSocket::Connect(const endpoint_type& ep, std::function<void(int)
   CHECK(write_req_ == NULL);
 
   fd_ = (fd << kFdShift);
-  read_eof_ = write_eof_ = 0;
+  read_eof_ = write_eof_ = hangup_seen_ = 0;
   OnSetProactor();
 
   if (on_pre_connect) {
@@ -446,6 +446,12 @@ void EpollSocket::RegisterOnErrorCb(std::function<void(uint32_t)> cb) {
   DCHECK(!error_cb_);
   error_cb_ = std::move(cb);
   rdhup_reported_ = 0;
+
+  // Re-add the watch so the event loop reports an earlier disconnect to this registration.
+  if (hangup_seen_ && arm_index_ >= 0) {
+    OnResetProactor();
+    OnSetProactor();
+  }
 }
 
 void EpollSocket::CancelOnErrorCb() {
@@ -552,6 +558,10 @@ void EpollSocket::Wakey(uint32_t ev_mask, int error, EpollProactor* cntr) {
   if (read_eof_ && write_eof_)
     ev_mask |= POLLHUP;
 #endif
+
+  // Set before any callback below, since it may register an error callback.
+  if (ev_mask & kErrMask)
+    hangup_seen_ = 1;
 
   HandleAsyncRequest(ev_mask);
   if (!error_cb_ || (ev_mask & kErrMask) == 0)
